@@ -81,7 +81,6 @@ async fn env() -> Env {
             },
             state_dir: Some(state_dir.path().to_path_buf()),
             certificate_fingerprint: None,
-            torrents: None,
         },
     )
     .unwrap();
@@ -960,7 +959,7 @@ fn pair_body(e: &Env, expected: Option<&str>, password: &str) -> Value {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn vpn_catalog_is_admin_only_and_has_ten_services_plus_two_private_networks() {
+async fn vpn_catalog_is_admin_only_and_lists_tailscale_and_zerotier() {
     let e = env().await;
     assert_eq!(
         send(&e, "GET", "/api/settings/vpn", None, None)
@@ -979,8 +978,12 @@ async fn vpn_catalog_is_admin_only_and_has_ten_services_plus_two_private_network
     let reply = send(&e, "GET", "/api/settings/vpn", Some(&admin), None).await;
     assert_eq!(reply.status, StatusCode::OK);
     let providers = reply.json.as_array().unwrap();
-    assert_eq!(providers.iter().filter(|p| p["mesh"].is_null()).count(), 10);
-    assert_eq!(providers.iter().filter(|p| !p["mesh"].is_null()).count(), 2);
+    let ids: Vec<&str> = providers
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["tailscale", "zerotier"]);
+    assert!(providers.iter().all(|p| !p["mesh"].is_null()));
     for p in providers {
         assert!(p["download"].as_str().unwrap().starts_with("https://"));
         assert!(p["guide"].as_str().unwrap().starts_with("https://"));

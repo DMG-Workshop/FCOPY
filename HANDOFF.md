@@ -1,5 +1,8 @@
 # fcopy handoff
 
+> Note, 2026-11-30: BitTorrent and the consumer VPN catalog have since been
+> removed; see the BitTorrent section below. The rest is as of 2026-10-30.
+
 Updated 2026-10-30. Repository: `C:\Users\Neraxis\Desktop\Projects\filecopy`.
 Branch: `web-dashboard`. Latest local commit: `feaa010` (`Complete torrent
 controls and service diagnostics`). The working tree was clean after that commit.
@@ -9,25 +12,13 @@ No changes were pushed.
 
 fcopy is a Rust workspace for local file copy and verification, authenticated
 QUIC transfers between paired PCs, an agent service, a web management console,
-an egui desktop GUI, and a separate BitTorrent lane.
+and an egui desktop GUI.
 
-### BitTorrent
+### BitTorrent (removed)
 
-- Engine uses librqbit 9 in `crates/fc-torrent`; torrents stay outside the
-  local copy queue.
-- Web console has an admin-only BitTorrent tab. It accepts magnet links and
-  `.torrent` files, supports optional peer addresses and per-transfer save
-  folders, and offers pause, resume, remove, and delete-data actions.
-- Desktop GUI has a separate BitTorrent tab/runtime with equivalent add and
-  transfer controls.
-- Magnets appear immediately as “Waiting for peers”. They retain the same row
-  and ID when metadata arrives, and can be paused, resumed, or removed while
-  waiting. Pausing stops metadata discovery; resuming restarts it.
-- Torrent state persists when a state directory is configured, including
-  paused/finished transfers and unresolved magnets.
-- DHT and tracker announces are off by default. Explicit launch flags are
-  `--torrent-dht` and `--torrent-trackers` for the desktop app and web serve
-  example. Direct peer addresses work without enabling either.
+BitTorrent, its VPN interface binding, and the consumer VPN catalog were removed
+on 2026-11-30. Tailscale and ZeroTier remain for reaching paired PCs. The code is
+in git history (`crates/fc-torrent`, `fc-gui/src/torrent.rs`) if it is needed again.
 
 ### Remote transfer and web security
 
@@ -44,8 +35,8 @@ an egui desktop GUI, and a separate BitTorrent lane.
 
 On 2026-10-30, these checks passed on Windows:
 
-- `cargo test --workspace` — all workspace test binaries passed, including all
-  9 torrent loopback tests, remote reconnect tests, web routes, and GUI tests.
+- `cargo test --workspace` — all workspace test binaries passed, including
+  remote reconnect tests, web routes, and GUI tests.
 - `cargo clippy --workspace --all-targets` — clean.
 - `rustfmt --edition 2024 --check` on the touched Rust files.
 - PowerShell parser check for `packaging/windows/test-service.ps1`.
@@ -57,9 +48,6 @@ $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 cargo test --workspace
 cargo clippy --workspace --all-targets
 ```
-
-Torrent loopback tests need local peer networking and filesystem access. If
-they fail inside a restricted sandbox, run them outside it.
 
 ## Remaining work and limitations
 
@@ -78,13 +66,9 @@ they fail inside a restricted sandbox, run them outside it.
    20,000 × 128-byte-file benchmark did not show a reproducible gain from the
    single-buffer experiment, so that code was removed.
 4. Remote pull/download direction is not implemented or currently planned.
-5. Desktop “Torrent feeds” and “Settings” entries are separate disabled
-   placeholders; they are not part of the BitTorrent feature.
 
 ## Useful commands
 
 - Run the web console locally with HTTP for development only:
   `cargo run -p fc-web --example serve -- <share-root> 8080 --http`
 - Agent service test: see the elevated PowerShell command above.
-- Desktop torrent state uses `FCOPY_CONFIG_DIR` when set; downloads default to
-  the user's Downloads directory.

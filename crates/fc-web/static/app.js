@@ -74,15 +74,6 @@ const STATE_LABELS = {
 
 const STATUS_LABELS = { online: 'online', offline: 'offline', identity_changed: 'identity changed' };
 
-const TORRENT_PHASE_LABELS = {
-  waiting: 'Waiting for peers',
-  checking: 'Checking',
-  downloading: 'Downloading',
-  seeding: 'Seeding',
-  paused: 'Paused',
-  failed: 'Failed',
-};
-
 const FILTERS = [
   { id: 'all', label: 'All items' },
   { id: 'running', label: 'Copying' },
@@ -154,7 +145,7 @@ function fcopy() {
     settingsNotice: '',
     settingsTab: 'appearance',
     vpnProviders: [],
-    vpnProvider: 'nordvpn',
+    vpnProvider: 'tailscale',
     vpnLoading: false,
     vpnNotice: '',
     vpnTarget: '',
@@ -165,15 +156,6 @@ function fcopy() {
     pairForm: { name: '', target: '', password: '', confirm: null },
     pairNotice: '',
     clientTimer: null,
-
-    // BitTorrent (admins only; rows arrive in the telemetry frames)
-    torrentsEnabled: false,
-    torrents: [],
-    torrentForm: { magnet: '', peers: '', file: null },
-    torrentNotice: '',
-    // The interface BitTorrent is bound to (a VPN's), or null when it is not bound.
-    torrentBinding: null,
-    torrentBindingLoaded: false,
 
     async start() {
       this.previewAppearance();
@@ -186,7 +168,6 @@ function fcopy() {
       if (info.ok) {
         const body = await info.json();
         this.certificate = body.certificate;
-        this.torrentsEnabled = body.torrents;
       }
       const r = await this.api('GET', '/api/me');
       if (r.ok) {
@@ -276,9 +257,6 @@ function fcopy() {
       this.resetRecovery();
       this.logs = [];
       this.selected = {};
-      this.torrents = [];
-      this.torrentBinding = null;
-      this.torrentBindingLoaded = false;
       this.vpnTarget = '';
       this.conflictPolicy = 'ask';
       this.conflictAll = false;
@@ -332,8 +310,6 @@ function fcopy() {
       if (frame.logs && frame.logs.length) {
         this.logs = [...frame.logs.reverse(), ...this.logs].slice(0, LOG_LIMIT);
       }
-      // The whole list arrives whenever it changes; absent means unchanged.
-      if (frame.torrents) this.torrents = frame.torrents;
       if (this.mode === 'history' && !this.historyBusy && (frame.jobs || []).some((job) => !this.isActive(job.state))) {
         this.loadHistory();
       }
@@ -536,102 +512,6 @@ function fcopy() {
       return 'text-dim';
     },
 
-    // ---------- BitTorrent ----------
-
-    torrentPhaseLabel(phase) {
-      return TORRENT_PHASE_LABELS[phase] || phase;
-    },
-
-    torrentPhaseClass(phase) {
-      if (phase === 'failed') return 'text-bad';
-      if (phase === 'seeding') return 'text-ok';
-      if (phase === 'downloading') return 'text-brand-light';
-      if (phase === 'paused') return 'text-warn';
-      return 'text-dim';
-    },
-
-    async torrentAct(t, verb) {
-      const r = await this.api('POST', `/api/torrents/${t.id}/${verb}`);
-      if (!r.ok) {
-        this.notify(await errorText(r));
-        // A refusal may be the kill switch; show the interface's state.
-        this.loadTorrentBinding();
-      }
-    },
-
-    async loadTorrentBinding() {
-      if (!this.isAdmin() || !this.torrentsEnabled) return;
-      const user = this.user;
-      try {
-        const r = await this.api('GET', '/api/torrents/binding');
-        if (this.user !== user) return;
-        this.torrentBinding = r.ok ? await r.json() : null;
-        this.torrentBindingLoaded = r.ok;
-      } catch {
-        if (this.user === user) this.torrentBindingLoaded = false;
-      }
-    },
-
-    torrentBindingText() {
-      const b = this.torrentBinding;
-      if (!b) return 'Not bound: BitTorrent uses the normal connection.';
-      if (b.state === 'present') return `Bound to ${b.interface}: if it disconnects, BitTorrent traffic stops.`;
-      if (b.state === 'missing') return `${b.interface} is not available: BitTorrent traffic is stopped. Connect the VPN.`;
-      return `${b.interface} was recreated by the VPN: restart the console service to use it.`;
-    },
-
-    torrentBindingClass() {
-      const b = this.torrentBinding;
-      if (!b) return 'text-dim';
-      return b.state === 'present' ? 'text-ok' : 'text-bad';
-    },
-
-    async removeTorrent(t, deleteFiles) {
-      const msg = deleteFiles
-        ? `Remove ${t.name} and delete its downloaded files? This cannot be undone.`
-        : `Remove ${t.name}? It stops; the downloaded files stay on disk.`;
-      if (!window.confirm(msg)) return;
-      const r = await this.api('DELETE', `/api/torrents/${t.id}?delete_files=${deleteFiles}`);
-      if (!r.ok) this.notify(await errorText(r));
-    },
-
-    async addTorrent() {
-      this.torrentNotice = '';
-      const magnet = this.torrentForm.magnet.trim();
-      const file = this.torrentForm.file;
-      let r;
-      const peers = this.torrentForm.peers.trim();
-      if (magnet) {
-        r = await this.api('POST', '/api/torrents/magnet', { magnet, peers: peers || null });
-      } else if (file) {
-        const query = peers ? `?peers=${encodeURIComponent(peers)}` : '';
-        // The body is the raw file, not JSON.
-        r = await fetch(`/api/torrents/file${query}`, {
-          method: 'POST',
-          headers: { ...CSRF_HEADERS, 'Content-Type': 'application/x-bittorrent' },
-          body: file,
-          credentials: 'same-origin',
-        });
-      } else {
-        this.torrentNotice = 'Paste a magnet link or choose a .torrent file.';
-        return;
-      }
-
-      if (r.status === 201) {
-        // A magnet link is listed at once as waiting for peers, then downloads under the same row.
-        this.resetTorrentForm();
-        this.closeModal();
-      } else {
-        this.torrentNotice = await errorText(r);
-        this.loadTorrentBinding();
-      }
-    },
-
-    resetTorrentForm() {
-      this.torrentForm = { magnet: '', peers: '', file: null };
-      if (this.$refs.torrentFile) this.$refs.torrentFile.value = '';
-    },
-
     allJobs() {
       return Object.values(this.jobs).sort((a, b) => b.id - a.id);
     },
@@ -758,7 +638,6 @@ function fcopy() {
         this.pairNotice = '';
         this.pairForm.confirm = null;
       }
-      if (name === 'torrent') this.torrentNotice = '';
     },
 
     closeModal() {
@@ -837,11 +716,6 @@ function fcopy() {
       }
       if (m === 'history') await this.loadHistory();
       if (m === 'disks') await this.loadDisks();
-      if (m === 'torrent') {
-        await this.loadTorrentBinding();
-        // The VPN can drop at any time; keep the status current while the tab is open.
-        this.clientTimer = setInterval(() => this.loadTorrentBinding(), 10000);
-      }
       if (m === 'recovery') await this.loadRecovery();
     },
 
@@ -919,7 +793,7 @@ function fcopy() {
         }
         this.vpnProviders = await r.json();
       } catch (e) {
-        this.vpnNotice = `Cannot load VPN services: ${e.message}`;
+        this.vpnNotice = `Cannot load private networks: ${e.message}`;
       } finally {
         this.vpnLoading = false;
       }

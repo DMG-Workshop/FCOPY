@@ -116,9 +116,8 @@ An explicit `SOURCE... DEST` launch is sent to the same queue, preserving
 `--verify` and an explicitly supplied global `--limit`.
 
 An open Add task draft is not overwritten. Incoming selections wait in order;
-finish or close the draft to open the next one. Active copies, recovery jobs and
-the separate torrent lane continue unchanged. Torrent DHT/tracker startup flags
-require closing the existing application before relaunching with those options.
+finish or close the draft to open the next one. Active copies and recovery jobs
+continue unchanged.
 
 Single-instance ownership is scoped to the client configuration directory
 (`FCOPY_CONFIG_DIR` overrides it). An OS-held lock prevents competing GUI queues;
@@ -140,8 +139,7 @@ and preservation of an open Add task draft.
 
 Desktop and web share a queue-first console design: orange accents, a compact
 overall progress card, readable transfer rows, separate History and Recovery
-views, and live copy telemetry with a bandwidth cap. Torrent activity stays in
-its own tab and does not inflate copy progress. Queue totals cover planned bytes;
+views, and live copy telemetry with a bandwidth cap. Queue totals cover planned bytes;
 pending jobs are measured when they start, so totals can grow.
 
 Open **Settings -> Appearance** (desktop) or **Settings -> Appearance** (web).
@@ -193,7 +191,7 @@ atomic and locked across app instances. Corrupt history is reported, not silentl
 discarded. Failed writes stay pending in memory; **Refresh / retry saving** retries
 after the storage problem is fixed. An abrupt process exit can lose results still
 pending a successful write. History is not crash recovery, a per-file audit log,
-or automatic transfer resumption, and does not include CLI or BitTorrent jobs.
+or automatic transfer resumption, and does not include CLI jobs.
 
 Web API: `GET /api/history` returns `{entries, persistent}` (newest first);
 `DELETE /api/history` clears the caller's scope and requires the normal
@@ -225,7 +223,7 @@ Jobs interrupted by closing the app are retained. Successfully finished jobs and
 explicitly cancelled/removed unfinished live jobs leave recovery. Failed jobs
 remain available to retry. Comparison skips count as skips in the normal
 queue/history summaries.
-Recovery does not apply to CLI or BitTorrent jobs.
+Recovery does not apply to CLI jobs.
 
 Desktop records live in `unfinished-desktop-jobs.toml` in the client configuration
 directory (`FCOPY_CONFIG_DIR` overrides it). Web records use `unfinished-jobs.toml`
@@ -270,22 +268,23 @@ Editing/removing a profile invalidates an open form using its previous values;
 already queued transfers keep their original settings. Corrupt files and failed
 saves are reported instead of silently discarding profiles.
 
-## VPN settings and private PC links
+## Private network settings (Tailscale, ZeroTier)
 
-**Desktop Settings / VPN** and **web Settings / VPN** link to official downloads
-and help for NordVPN, ExpressVPN, Surfshark, Proton VPN, Mullvad, Private Internet
-Access, CyberGhost, Windscribe, TunnelBear, and IPVanish. This is a representative
-selection of ten services, not a ranking or endorsement.
+**Desktop Settings / Private network** and **web Settings / VPN** link to the
+official downloads and help for **Tailscale** and **ZeroTier**. Both connect your
+PCs over the internet without opening ports, which is what paired-PC transfers
+need when the PCs are not on the same LAN. This is not an endorsement.
 
-The desktop can save an installed app's absolute executable path per provider
+The desktop can save an installed app's absolute executable path per network
 and open it on demand. On macOS an `.app` bundle is also supported. Use a path
 without quotes or command-line arguments; an empty path removes the saved link.
 App links and an optional remote target are saved in `vpn-links.toml` in the
-client configuration directory. No VPN credentials are collected or saved.
+client configuration directory. No network credentials are collected or saved.
+Links saved by older versions for consumer VPN services are dropped when loaded.
 Web links open on the **browser's device**; the console never launches programs
-on its host. Install and connect the VPN on the **console host** for web transfers.
+on its host. Install and connect the network on the **console host** for web transfers.
 
-For private PC-to-PC transfers, select **Tailscale** or **ZeroTier** in VPN settings:
+For private PC-to-PC transfers, select **Tailscale** or **ZeroTier**:
 
 1. Follow the [Tailscale quickstart](https://tailscale.com/docs/how-to/quickstart)
    or [ZeroTier guide](https://docs.zerotier.com/start/) on both PCs. Join the same

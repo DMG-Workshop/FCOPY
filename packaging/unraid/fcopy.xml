@@ -14,6 +14,6 @@
   <ExtraParams>--user=99:100 --security-opt=no-new-privileges --cap-drop=ALL</ExtraParams>
   <Shell>sh</Shell>
   <Config Name="HTTPS console" Target="8443" Default="8443" Mode="tcp" Description="HTTPS only; accept the self-signed certificate after comparing its fingerprint." Type="Port" Display="always" Required="true" Mask="false">8443</Config>
-  <Config Name="Persistent configuration" Target="/config" Default="/mnt/user/appdata/fcopy" Mode="rw" Description="Accounts, TLS identity, profiles, history, recovery and torrent state. Must be writable by UID 99 / GID 100." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/fcopy</Config>
+  <Config Name="Persistent configuration" Target="/config" Default="/mnt/user/appdata/fcopy" Mode="rw" Description="Accounts, TLS identity, profiles, history and recovery. Must be writable by UID 99 / GID 100." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/fcopy</Config>
   <Config Name="Transfer data" Target="/data" Default="/mnt/user/fcopy" Mode="rw" Description="Only this mapped directory is available to transfers. Must have suitable nobody/users permissions." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/fcopy</Config>
 </Container>

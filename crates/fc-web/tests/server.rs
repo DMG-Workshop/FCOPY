@@ -38,7 +38,7 @@ impl Server {
             .arg(directory.join("config"))
             .arg("--root")
             .arg(directory.join("data"))
-            .args(["--listen", "127.0.0.1:0", "--no-torrents"])
+            .args(["--listen", "127.0.0.1:0"])
             .arg("--admin-password-file")
             .arg(directory.join("password"))
             .stdout(Stdio::piped())

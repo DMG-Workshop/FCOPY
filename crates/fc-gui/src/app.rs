@@ -21,7 +21,6 @@ use fc_engine::{
 use crate::Startup;
 use crate::remote::{self, PeerSearch, RemoteBrowser, RemoteForm};
 use crate::state::{AppState, JobRow, LogKind};
-use crate::torrent::{self, Torrents};
 use fc_engine::conflict::{ConflictPolicy, ConflictAction, ConflictChoice};
 
 pub(crate) fn ok(ui: &egui::Ui) -> Color32 {
@@ -51,7 +50,6 @@ enum View {
     Recovery,
     Disks,
     Peers,
-    Torrents,
     Logs,
     Settings,
 }
@@ -137,7 +135,6 @@ pub struct FcApp {
     peers: PeerSearch,
     peer_list: Vec<fc_remote::discovery::Peer>,
     browser: RemoteBrowser,
-    torrents: Torrents,
     notice: Option<String>,
     vpn: crate::vpn::VpnSettings,
     profiles: crate::profiles::Profiles,
@@ -182,7 +179,6 @@ impl FcApp {
             peers: PeerSearch::default(),
             peer_list: Vec::new(),
             browser: RemoteBrowser::default(),
-            torrents: Torrents::start(startup.torrent_dht, startup.torrent_trackers),
             notice: None,
             vpn: crate::vpn::VpnSettings::default(),
             profiles: crate::profiles::Profiles::default(),
@@ -219,19 +215,12 @@ impl FcApp {
             }
             if startup.sources.is_empty() {
                 if startup.verify { self.form.verify = VerifyMode::ReadBack; }
-                if startup.torrent_dht || startup.torrent_trackers {
-                    self.notice = Some("Torrent network options are startup-only. Close FCOPY before changing them.".into());
-                    self.show_add = true;
-                    return;
-                }
                 continue;
             }
             self.form = NewTransfer::from_startup(&startup);
             self.browser = RemoteBrowser::default();
             self.view = View::Queue;
-            self.notice = if startup.torrent_dht || startup.torrent_trackers {
-                Some("Files received. Torrent network options apply only when starting the first window.".into())
-            } else { None };
+            self.notice = None;
             self.show_add = true;
             if startup.dest.is_some() { self.start_transfer(); }
             return;
@@ -357,19 +346,6 @@ impl FcApp {
             if ui.selectable_label(self.view == View::History, "History").clicked() { self.view = View::History; }
             if ui.selectable_label(self.view == View::Recovery, "Recovery").clicked() { self.view = View::Recovery; }
             if ui.selectable_label(self.view == View::Disks, "Disks").clicked() { self.view = View::Disks; }
-            // The tab stays open when the engine is off, so its error, Retry and the
-            // network choice (for example, a VPN interface that was down) can be reached.
-            let label = if self.torrents.is_running() {
-                "BitTorrent"
-            } else {
-                "BitTorrent (off)"
-            };
-            if ui
-                .selectable_label(self.view == View::Torrents, label)
-                .clicked()
-            {
-                self.view = View::Torrents;
-            }
             if ui.selectable_label(self.view == View::Logs, "Logs").clicked() {
                 self.view = View::Logs;
                 self.state.unseen = 0;
@@ -577,7 +553,6 @@ impl FcApp {
                 }
             }
             ui.separator();
-            ui.weak("Torrent activity stays in its own tab and is not included in copy progress.");
             if ui.button("Appearance / settings").clicked() { self.view = View::Settings; }
         });
     }
@@ -1509,14 +1484,12 @@ impl eframe::App for FcApp {
             egui::SidePanel::right("monitor").resizable(true).default_width(260.0).width_range(220.0..=340.0)
                 .show(ctx, |ui| self.monitor(ui));
         }
-        self.torrents.refresh();
         egui::CentralPanel::default().show(ctx, |ui| match self.view {
             View::Queue => self.queue_view(ui),
             View::History => self.history.show(ui),
             View::Recovery => self.recovery.show(ui),
             View::Disks => self.storage.show(ui),
             View::Peers => self.peers_view(ui),
-            View::Torrents => torrent::show(ui, &mut self.torrents),
             View::Logs => self.logs_view(ui),
             View::Settings => {
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1567,10 +1540,6 @@ impl eframe::App for FcApp {
         if self.state.active.is_some() && !self.state.paused {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
-        // Torrent rates and progress change without events, so the tab repaints on a timer.
-        if self.torrents.is_busy() {
-            ctx.request_repaint_after(Duration::from_millis(500));
-        }
         self.appearance.overlay(ctx);
     }
 
@@ -1582,6 +1551,5 @@ impl eframe::App for FcApp {
         self.pump_events();
         self.recovery.shutdown();
         self.history.shutdown();
-        self.torrents.shutdown();
     }
 }

@@ -421,7 +421,6 @@ mod tests {
             dest: Some(directory.path().join("destination")),
             verify: true,
             limit: Some(20_000_000),
-            ..Default::default()
         };
         assert!(matches!(
             connect(directory.path(), &startup).unwrap(),

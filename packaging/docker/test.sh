@@ -21,7 +21,7 @@ docker run --detach --name "$container" --user "$(id -u):$(id -g)" \
     --mount "type=bind,src=$work/config,dst=/config" \
     --mount "type=bind,src=$work/data,dst=/data" \
     --mount "type=bind,src=$work/password,dst=/run/bootstrap-password,readonly" \
-    "$image" --admin-password-file /run/bootstrap-password --no-torrents > /dev/null
+    "$image" --admin-password-file /run/bootstrap-password > /dev/null
 wait_ready() {
     # Docker can assign a different ephemeral host port after a restart.
     port=$(docker port "$container" 8443/tcp | cut -d: -f2)

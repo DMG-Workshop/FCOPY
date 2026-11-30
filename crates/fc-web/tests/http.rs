@@ -46,7 +46,6 @@ async fn setup() -> App {
             },
             state_dir: None,
             certificate_fingerprint: None,
-            torrents: None,
         },
     )
     .unwrap();

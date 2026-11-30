@@ -20,66 +20,9 @@ use serde::Serialize;
 use tokio::sync::broadcast;
 
 use fc_engine::{Event, JobId, JobInfo, JobState};
-use fc_torrent::{TorrentEngine, TorrentPhase, TorrentStatus};
 
 use crate::AppState;
 use crate::auth::Principal;
-
-/// One BitTorrent transfer, as the console shows it. Admins only.
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct TorrentDto {
-    pub id: usize,
-    /// The torrent's name, or its info hash until the name is known.
-    pub name: String,
-    pub info_hash: String,
-    /// `checking`, `downloading`, `seeding`, `paused`, or `failed`.
-    pub phase: &'static str,
-    pub finished: bool,
-    /// 0–100.
-    pub percent: f64,
-    pub progress_bytes: u64,
-    pub total_bytes: u64,
-    pub rate_bps: f64,
-    pub upload_bps: f64,
-    pub uploaded_bytes: u64,
-    pub live_peers: u32,
-    pub error: Option<String>,
-}
-
-const MIB: f64 = 1024.0 * 1024.0;
-
-impl TorrentDto {
-    pub fn from_status(s: &TorrentStatus) -> Self {
-        let phase = match s.phase() {
-            TorrentPhase::WaitingForMetadata => "waiting",
-            TorrentPhase::Checking => "checking",
-            TorrentPhase::Downloading => "downloading",
-            TorrentPhase::Seeding => "seeding",
-            TorrentPhase::Paused => "paused",
-            TorrentPhase::Failed => "failed",
-        };
-        Self {
-            id: s.id,
-            name: s.name.clone().unwrap_or_else(|| s.info_hash.clone()),
-            info_hash: s.info_hash.clone(),
-            phase,
-            finished: s.finished,
-            percent: s.percent(),
-            progress_bytes: s.progress_bytes,
-            total_bytes: s.total_bytes,
-            rate_bps: s.download_mbps * MIB,
-            upload_bps: s.upload_mbps * MIB,
-            uploaded_bytes: s.uploaded_bytes,
-            live_peers: s.live_peers,
-            error: s.error.clone(),
-        }
-    }
-}
-
-/// The torrent lane's rows, or nothing when it is not configured.
-fn torrent_rows(engine: &TorrentEngine) -> Vec<TorrentDto> {
-    engine.list().iter().map(TorrentDto::from_status).collect()
-}
 
 /// Frame interval: 10 Hz.
 pub const TICK: Duration = Duration::from_millis(100);
@@ -174,10 +117,6 @@ pub struct Frame {
     pub jobs: Vec<JobDto>,
     pub removed: Vec<JobId>,
     pub logs: Vec<LogLine>,
-    /// The whole torrent list, sent when it changed. `None` leaves the page's
-    /// list as it is. Only administrators ever receive it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub torrents: Option<Vec<TorrentDto>>,
 }
 
 /// Start the producer: a blocking thread drains the queue's (std) receiver
@@ -207,8 +146,6 @@ pub fn spawn_producer(state: Arc<AppState>, events: std::sync::mpsc::Receiver<Ev
         let mut dirty = BTreeSet::new();
         let mut removed = Vec::new();
         let mut logs = Vec::new();
-        // Torrent stats change without queue events, so the lane is compared each tick.
-        let mut last_torrents: Option<Vec<TorrentDto>> = None;
         loop {
             let event = tokio::select! {
                 ev = rx.recv() => Some(ev),
@@ -237,28 +174,15 @@ pub fn spawn_producer(state: Arc<AppState>, events: std::sync::mpsc::Receiver<Ev
                     None => break,
                 },
                 None => {
-                    let torrents = state
-                        .torrents
-                        .as_ref()
-                        .map(torrent_rows)
-                        .filter(|now| last_torrents.as_ref() != Some(now));
-                    if torrents.is_some() {
-                        last_torrents = torrents.clone();
-                    }
-                    if dirty.is_empty()
-                        && removed.is_empty()
-                        && logs.is_empty()
-                        && torrents.is_none()
-                    {
+                    if dirty.is_empty() && removed.is_empty() && logs.is_empty() {
                         continue;
                     }
-                    let mut frame = build_frame(
+                    let frame = build_frame(
                         &state,
                         &dirty,
                         std::mem::take(&mut removed),
                         std::mem::take(&mut logs),
                     );
-                    frame.torrents = torrents;
                     dirty.clear();
                     // No subscribers is fine: nobody is watching.
                     let _ = state.telemetry.send(Arc::new(frame));
@@ -344,7 +268,6 @@ fn build_frame(
         jobs,
         removed,
         logs,
-        torrents: None,
     }
 }
 
@@ -353,19 +276,13 @@ pub fn visible(frame: &Frame, who: &Principal, owners: &BTreeMap<JobId, String>)
     let mine = |job: JobId| who.is_admin() || owners.get(&job).is_some_and(|o| *o == who.name);
     let jobs: Vec<JobDto> = frame.jobs.iter().filter(|j| mine(j.id)).cloned().collect();
     let logs: Vec<LogLine> = frame.logs.iter().filter(|l| mine(l.job)).cloned().collect();
-    let torrents = if who.is_admin() {
-        frame.torrents.clone()
-    } else {
-        None
-    };
-    if jobs.is_empty() && logs.is_empty() && frame.removed.is_empty() && torrents.is_none() {
+    if jobs.is_empty() && logs.is_empty() && frame.removed.is_empty() {
         return None;
     }
     Some(Frame {
         jobs,
         removed: frame.removed.clone(),
         logs,
-        torrents,
     })
 }
 
@@ -388,13 +305,11 @@ fn full_snapshot(state: &AppState, who: &Principal) -> Frame {
         .iter()
         .map(|info| JobDto::from_info(info, owners.get(&info.id).map(String::as_str)))
         .collect();
-    let torrents = state.torrents.as_ref().map(torrent_rows);
     visible(
         &Frame {
             jobs,
             removed: vec![],
             logs: vec![],
-            torrents,
         },
         who,
         &owners,
@@ -486,7 +401,6 @@ mod tests {
                     message: "b".into(),
                 },
             ],
-            torrents: None,
         };
         let bob = Principal {
             name: "bob".into(),
@@ -510,38 +424,12 @@ mod tests {
             jobs: vec![dto(1, "alice")],
             removed: vec![],
             logs: vec![],
-            torrents: None,
         };
         let eve = Principal {
             name: "eve".into(),
             role: crate::auth::Role::User,
         };
         assert!(visible(&frame, &eve, &owners).is_none());
-    }
-
-    #[test]
-    fn torrents_reach_administrators_only() {
-        let owners = BTreeMap::new();
-        let frame = Frame {
-            torrents: Some(vec![]),
-            ..Default::default()
-        };
-        let bob = Principal {
-            name: "bob".into(),
-            role: crate::auth::Role::User,
-        };
-        assert!(
-            visible(&frame, &bob, &owners).is_none(),
-            "a torrent-only frame is nothing to a user"
-        );
-        let admin = Principal {
-            name: "root".into(),
-            role: crate::auth::Role::Admin,
-        };
-        assert_eq!(
-            visible(&frame, &admin, &owners).unwrap().torrents,
-            Some(vec![])
-        );
     }
 
     #[test]
