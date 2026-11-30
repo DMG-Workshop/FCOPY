@@ -357,21 +357,18 @@ impl FcApp {
             if ui.selectable_label(self.view == View::History, "History").clicked() { self.view = View::History; }
             if ui.selectable_label(self.view == View::Recovery, "Recovery").clicked() { self.view = View::Recovery; }
             if ui.selectable_label(self.view == View::Disks, "Disks").clicked() { self.view = View::Disks; }
-            let running = self.torrents.is_running();
-            let tab = ui.add_enabled(
-                running,
-                egui::Button::new("BitTorrent")
-                    .selected(self.view == View::Torrents)
-                    .frame(false),
-            );
-            if running {
-                if tab.clicked() {
-                    self.view = View::Torrents;
-                }
+            // The tab stays open when the engine is off, so its error, Retry and the
+            // network choice (for example, a VPN interface that was down) can be reached.
+            let label = if self.torrents.is_running() {
+                "BitTorrent"
             } else {
-                tab.on_disabled_hover_text(
-                    "The BitTorrent engine could not start. See the BitTorrent tab.",
-                );
+                "BitTorrent (off)"
+            };
+            if ui
+                .selectable_label(self.view == View::Torrents, label)
+                .clicked()
+            {
+                self.view = View::Torrents;
             }
             if ui.selectable_label(self.view == View::Logs, "Logs").clicked() {
                 self.view = View::Logs;

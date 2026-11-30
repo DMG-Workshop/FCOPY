@@ -192,6 +192,10 @@ Done since the handoff, each with tests:
   or browser-local `fcopy.appearance.v1`. Never send browser appearance to the host.
   `static/console.css` is authored CSS loaded after generated `static/app.css`;
   `appearance.js` loads before `app.js` to apply the initial palette before paint.
+  Rebuild `app.css` after changing classes in `index.html` or `app.js`, from inside
+  `crates/fc-web/static` (Tailwind also scans the folder it runs in; from the repo
+  root it picks up words in Rust sources):
+  `npm i --no-save --no-package-lock @tailwindcss/cli@4.3.3 tailwindcss@4.3.3 && npx tailwindcss -i src/app.css -o app.css --minify && rm -rf node_modules`
 - File conflicts: desktop/web default to Ask; Replace, Skip, Keep both, Compare and
   job-scoped apply-all work for local copies/uploads/downloads. Compare skips identical
   files and asks again for differences. CLI `--conflict` supports unattended policies.

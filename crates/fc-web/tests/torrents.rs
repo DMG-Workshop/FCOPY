@@ -25,12 +25,20 @@ struct Env {
 }
 
 async fn env(with_torrents: bool) -> Env {
+    env_bound(with_torrents, None).await
+}
+
+/// `bind` binds the engine's traffic to that interface.
+async fn env_bound(with_torrents: bool, bind: Option<&str>) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let torrents = if with_torrents {
         Some(
-            TorrentEngine::start(EngineConfig::new(dir.path().join("torrents")))
-                .await
-                .unwrap(),
+            TorrentEngine::start(EngineConfig {
+                bind_interface: bind.map(str::to_owned),
+                ..EngineConfig::new(dir.path().join("torrents"))
+            })
+            .await
+            .unwrap(),
         )
     } else {
         None
@@ -192,6 +200,54 @@ async fn torrent_routes_are_admin_only() {
     )
     .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
+    e.state.torrents.as_ref().unwrap().shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_binding_is_null_when_not_bound_and_admin_only() {
+    let e = env(true).await;
+    let admin = login(&e, "admin", "admin-password").await;
+    let r = send(
+        &e,
+        "GET",
+        "/api/torrents/binding",
+        Some(&admin),
+        Body::empty(),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json, Value::Null);
+    let bob = login(&e, "bob", "bobs-password").await;
+    let r = send(
+        &e,
+        "GET",
+        "/api/torrents/binding",
+        Some(&bob),
+        Body::empty(),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    e.state.torrents.as_ref().unwrap().shutdown().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bound_engine_reports_its_interface_as_present() {
+    let e = env_bound(true, Some("lo")).await;
+    let admin = login(&e, "admin", "admin-password").await;
+    let r = send(
+        &e,
+        "GET",
+        "/api/torrents/binding",
+        Some(&admin),
+        Body::empty(),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json, json!({ "interface": "lo", "state": "present" }));
     e.state.torrents.as_ref().unwrap().shutdown().await;
 }
 

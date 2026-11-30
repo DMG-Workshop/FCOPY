@@ -50,11 +50,11 @@ pub enum TorrentError {
     #[error("{0}")]
     InterfaceName(String),
     #[error(
-        "BitTorrent is bound to {0}, which is not available. Connect the VPN that creates it, then try again"
+        "BitTorrent is bound to {0}, which is not available. Connect the VPN that creates it, then try again."
     )]
     InterfaceMissing(String),
     #[error(
-        "BitTorrent is bound to {0}, which was recreated since BitTorrent started. Restart BitTorrent to use it"
+        "BitTorrent is bound to {0}, which was recreated since BitTorrent started. Restart BitTorrent to use it."
     )]
     InterfaceReplaced(String),
 }

@@ -237,6 +237,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/users", get(api::list_users).post(api::create_user))
         .route("/api/users/{name}", delete(api::delete_user))
         .route("/api/torrents", get(api::list_torrents))
+        .route("/api/torrents/binding", get(api::torrent_binding))
         .route("/api/torrents/magnet", post(api::add_magnet))
         .route(
             "/api/torrents/file",

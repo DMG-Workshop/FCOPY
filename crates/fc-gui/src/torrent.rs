@@ -2,15 +2,24 @@
 //! window never waits on the network: list reads are immediate, and the few
 //! engine calls that change state (add, pause, remove) return at once.
 //!
-//! The pure parts (form checks, peer parsing, labels) are free of egui and
-//! tested headlessly; [`show`] only draws.
+//! The pure parts (form checks, peer parsing, labels, network settings) are free
+//! of egui and tested headlessly; [`show`] only draws.
+//!
+//! BitTorrent can be bound to one network interface, such as the one a VPN app
+//! creates. The choice is saved in `torrent-network.toml`. If that file cannot be
+//! read, the engine stays off rather than starting unbound.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Color32, RichText};
 use fc_engine::units::human_rate;
-use fc_torrent::{AddOptions, EngineConfig, TorrentEngine, TorrentPhase, TorrentStatus};
+use fc_torrent::interface::{self, BINDING_SUPPORTED};
+use fc_torrent::{
+    AddOptions, BindingStatus, EngineConfig, InterfaceState, TorrentEngine, TorrentPhase,
+    TorrentStatus,
+};
+use serde::{Deserialize, Serialize};
 
 use crate::app::{accent, bad, dim, ok, warn};
 
@@ -120,6 +129,90 @@ pub fn default_folder() -> PathBuf {
     }
 }
 
+/// The saved network choice for the BitTorrent lane.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkSettings {
+    /// Bind all BitTorrent traffic to this interface. `None` uses any route.
+    #[serde(default)]
+    pub bind_interface: Option<String>,
+}
+
+impl NetworkSettings {
+    /// A missing file means nothing was chosen yet. A file that exists but cannot be
+    /// read is an error, so a saved binding is never silently dropped.
+    pub fn load_from(path: &Path) -> Result<Self, String> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        if let Some(name) = &self.bind_interface {
+            interface::validate_name(name)?;
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let text = toml::to_string(self).map_err(|e| e.to_string())?;
+        fc_remote::config::write_private(path, text.as_bytes()).map_err(|e| e.to_string())
+    }
+}
+
+fn network_file() -> PathBuf {
+    fc_remote::config::default_client_dir().join("torrent-network.toml")
+}
+
+/// How a status line should look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Good,
+    Bad,
+    Quiet,
+}
+
+/// The status line for the binding of a running engine.
+pub fn binding_message(binding: Option<&BindingStatus>) -> (Tone, String) {
+    match binding {
+        None => (
+            Tone::Quiet,
+            "Not bound: BitTorrent uses your normal connection.".into(),
+        ),
+        Some(b) => match b.state {
+            InterfaceState::Present => (
+                Tone::Good,
+                format!(
+                    "Bound to {}. If it disconnects, BitTorrent traffic stops instead of using your normal connection.",
+                    b.interface
+                ),
+            ),
+            InterfaceState::Missing => (
+                Tone::Bad,
+                format!(
+                    "{} is not available, so BitTorrent traffic is stopped. Connect the VPN that creates it.",
+                    b.interface
+                ),
+            ),
+            InterfaceState::Replaced => (
+                Tone::Bad,
+                format!(
+                    "{} was recreated by the VPN. Restart BitTorrent to send traffic through it again.",
+                    b.interface
+                ),
+            ),
+        },
+    }
+}
+
+/// What the interface picker shows for a choice.
+pub fn choice_label(choice: Option<&str>) -> String {
+    match choice {
+        None => "Any network (not bound)".into(),
+        Some(name) => name.into(),
+    }
+}
+
 /// The running engine and the runtime it lives on.
 pub struct Lane {
     rt: tokio::runtime::Runtime,
@@ -128,7 +221,11 @@ pub struct Lane {
 
 impl Lane {
     /// Start the engine. Waiting magnets and transfers come back from the state folder.
-    pub fn start(dht: bool, trackers: bool) -> Result<Lane, String> {
+    pub fn start(
+        dht: bool,
+        trackers: bool,
+        bind_interface: Option<String>,
+    ) -> Result<Lane, String> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -138,6 +235,7 @@ impl Lane {
             state_dir: Some(fc_remote::config::default_client_dir().join("torrents")),
             dht,
             trackers,
+            bind_interface,
             ..EngineConfig::new(default_folder())
         };
         let engine = rt
@@ -198,21 +296,86 @@ pub struct Torrents {
     form: TorrentForm,
     show_form: bool,
     notice: Option<String>,
+    /// Launch options, kept so the engine can be restarted.
+    dht: bool,
+    trackers: bool,
+    settings_path: PathBuf,
+    /// The saved network choice the engine runs with.
+    network: NetworkSettings,
+    /// The interface picked in the tab, applied with "Apply and restart".
+    choice: Option<String>,
+    interfaces: Vec<String>,
 }
 
 impl Torrents {
     /// Start the engine. A failure is shown in the tab rather than stopping the app.
     pub fn start(dht: bool, trackers: bool) -> Torrents {
-        match Lane::start(dht, trackers) {
-            Ok(lane) => Torrents {
-                lane: Some(lane),
-                ..Default::default()
-            },
-            Err(e) => Torrents {
-                start_error: Some(e),
-                ..Default::default()
-            },
+        Self::start_with(dht, trackers, network_file())
+    }
+
+    fn start_with(dht: bool, trackers: bool, settings_path: PathBuf) -> Torrents {
+        let mut t = Torrents {
+            dht,
+            trackers,
+            settings_path,
+            interfaces: interface::list(),
+            ..Default::default()
+        };
+        match NetworkSettings::load_from(&t.settings_path) {
+            Ok(network) => {
+                t.choice = network.bind_interface.clone();
+                t.network = network;
+                t.launch();
+            }
+            // Fail closed: an unreadable choice might have been a VPN binding.
+            Err(e) => {
+                t.start_error = Some(format!(
+                    "BitTorrent stays off because its network settings could not be read ({e}). Choose a network below and apply it."
+                ))
+            }
         }
+        t
+    }
+
+    fn launch(&mut self) {
+        match Lane::start(self.dht, self.trackers, self.network.bind_interface.clone()) {
+            Ok(lane) => {
+                self.lane = Some(lane);
+                self.start_error = None;
+            }
+            Err(e) => self.start_error = Some(e),
+        }
+    }
+
+    /// Stop the engine if it runs, and start it again with the saved settings.
+    pub fn restart(&mut self) {
+        self.shutdown();
+        self.rows.clear();
+        self.launch();
+        self.refresh();
+    }
+
+    /// Save the picked interface and restart the engine with it.
+    fn apply_network(&mut self) {
+        let next = NetworkSettings {
+            bind_interface: self.choice.clone(),
+        };
+        if let Err(e) = next.save_to(&self.settings_path) {
+            self.notice = Some(format!("The network choice was not saved: {e}"));
+            return;
+        }
+        self.network = next;
+        self.restart();
+        self.notice = Some(match (&self.lane, &self.network.bind_interface) {
+            (Some(_), Some(name)) => format!("BitTorrent restarted, bound to {name}."),
+            (Some(_), None) => "BitTorrent restarted without a binding.".into(),
+            (None, _) => "Saved, but BitTorrent could not start. See above.".into(),
+        });
+    }
+
+    /// The binding of the running engine.
+    pub fn binding(&self) -> Option<BindingStatus> {
+        self.lane.as_ref().and_then(|l| l.engine.binding())
     }
 
     pub fn is_running(&self) -> bool {
@@ -264,11 +427,19 @@ impl Torrents {
 
 /// Draw the tab: the add form, then the transfers.
 pub fn show(ui: &mut egui::Ui, t: &mut Torrents) {
+    network_section(ui, t);
+    ui.separator();
     if t.lane.is_none() {
         ui.add_space(12.0);
         ui.colored_label(bad(ui), "The BitTorrent engine could not start.");
         if let Some(e) = &t.start_error {
             ui.weak(e);
+        }
+        if ui.button("Retry").clicked() {
+            t.restart();
+        }
+        if let Some(n) = &t.notice {
+            ui.weak(n);
         }
         return;
     }
@@ -386,6 +557,62 @@ enum Action {
     DeleteData,
 }
 
+/// The binding status and the interface picker.
+fn network_section(ui: &mut egui::Ui, t: &mut Torrents) {
+    ui.strong("Network");
+    if !BINDING_SUPPORTED {
+        ui.weak("Binding BitTorrent to a VPN interface is available on Linux and macOS. On this system, use your VPN app's own kill switch.");
+        return;
+    }
+    if t.lane.is_some() {
+        let binding = t.binding();
+        let (tone, text) = binding_message(binding.as_ref());
+        let color = match tone {
+            Tone::Good => ok(ui),
+            Tone::Bad => bad(ui),
+            Tone::Quiet => dim(ui),
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(color, text);
+            if binding.is_some_and(|b| b.state == InterfaceState::Replaced)
+                && ui.button("Restart BitTorrent").clicked()
+            {
+                t.restart();
+            }
+        });
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Bind to interface");
+        egui::ComboBox::from_id_salt("torrent_bind_interface")
+            .selected_text(choice_label(t.choice.as_deref()))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut t.choice, None, choice_label(None));
+                // Keep the saved name selectable while its VPN is down and it is not listed.
+                let mut names = t.interfaces.clone();
+                if let Some(saved) = &t.network.bind_interface {
+                    if !names.contains(saved) {
+                        names.push(saved.clone());
+                    }
+                }
+                for name in names {
+                    let label = choice_label(Some(&name));
+                    ui.selectable_value(&mut t.choice, Some(name), label);
+                }
+            });
+        if ui.button("Refresh list").clicked() {
+            t.interfaces = interface::list();
+        }
+        let changed = t.choice != t.network.bind_interface;
+        if ui
+            .add_enabled(changed, egui::Button::new("Apply and restart BitTorrent"))
+            .clicked()
+        {
+            t.apply_network();
+        }
+    });
+    ui.weak("Pick the interface your VPN app creates, such as wg0 or tun0 (utun on macOS). FCOPY does not start the VPN; while the interface is missing, BitTorrent traffic stays stopped.");
+}
+
 fn add_form(ui: &mut egui::Ui, t: &mut Torrents) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
         egui::Grid::new("torrent_form").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
@@ -488,6 +715,108 @@ mod tests {
         ] {
             assert!(!phase_label(p).is_empty());
         }
+    }
+
+    #[test]
+    fn network_settings_round_trip_and_a_missing_file_means_unbound() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("torrent-network.toml");
+        assert_eq!(
+            NetworkSettings::load_from(&path).unwrap(),
+            NetworkSettings::default()
+        );
+        let bound = NetworkSettings {
+            bind_interface: Some("wg0".into()),
+        };
+        bound.save_to(&path).unwrap();
+        assert_eq!(NetworkSettings::load_from(&path).unwrap(), bound);
+    }
+
+    #[test]
+    fn an_unreadable_settings_file_is_an_error_not_a_silent_unbind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("torrent-network.toml");
+        std::fs::write(&path, "bind_interface = [not toml").unwrap();
+        assert!(NetworkSettings::load_from(&path).is_err());
+    }
+
+    #[test]
+    fn a_malformed_interface_name_is_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("torrent-network.toml");
+        let bad_name = NetworkSettings {
+            bind_interface: Some("wg 0".into()),
+        };
+        assert!(bad_name.save_to(&path).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_engine_stays_off_when_the_settings_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("torrent-network.toml");
+        std::fs::write(&path, "bind_interface = [not toml").unwrap();
+        let t = Torrents::start_with(false, false, path);
+        assert!(!t.is_running());
+        assert!(t.start_error.as_deref().unwrap().contains("stays off"));
+    }
+
+    #[test]
+    fn the_engine_stays_off_when_its_interface_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("torrent-network.toml");
+        NetworkSettings {
+            bind_interface: Some("fcopy-nope0".into()),
+        }
+        .save_to(&path)
+        .unwrap();
+        let t = Torrents::start_with(false, false, path);
+        assert!(!t.is_running());
+        let error = t.start_error.unwrap();
+        if BINDING_SUPPORTED {
+            assert!(error.contains("fcopy-nope0"), "{error}");
+        } else {
+            assert!(error.contains("not supported"), "{error}");
+        }
+        assert_eq!(t.choice.as_deref(), Some("fcopy-nope0"));
+    }
+
+    #[test]
+    fn status_lines_say_whether_traffic_can_flow() {
+        assert_eq!(binding_message(None).0, Tone::Quiet);
+        let status = |state| BindingStatus {
+            interface: "wg0".into(),
+            state,
+        };
+        let (tone, text) = binding_message(Some(&status(InterfaceState::Present)));
+        assert_eq!(tone, Tone::Good);
+        assert!(text.contains("traffic stops"));
+        let (tone, text) = binding_message(Some(&status(InterfaceState::Missing)));
+        assert_eq!(tone, Tone::Bad);
+        assert!(text.contains("Connect the VPN"));
+        let (tone, text) = binding_message(Some(&status(InterfaceState::Replaced)));
+        assert_eq!(tone, Tone::Bad);
+        assert!(text.contains("Restart BitTorrent"));
+        assert_eq!(choice_label(None), "Any network (not bound)");
+        assert_eq!(choice_label(Some("wg0")), "wg0");
+    }
+
+    #[test]
+    fn the_tab_renders_with_the_engine_off_and_offers_the_network_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("torrent-network.toml");
+        NetworkSettings {
+            bind_interface: Some("fcopy-nope0".into()),
+        }
+        .save_to(&path)
+        .unwrap();
+        let mut t = Torrents::start_with(false, false, path);
+        let ctx = egui::Context::default();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show(ui, &mut t));
+        });
+        assert!(!output.shapes.is_empty());
+        assert!(!t.is_running());
     }
 
     #[test]
