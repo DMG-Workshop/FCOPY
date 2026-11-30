@@ -7,10 +7,15 @@
 
 mod common;
 
+// Each import is limited to the platforms whose tests use it, so no build warns.
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use common::{seed_one_file, wait_for};
-use fc_torrent::{EngineConfig, InterfaceState, TorrentEngine, TorrentError};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use fc_torrent::InterfaceState;
+use fc_torrent::{EngineConfig, TorrentEngine, TorrentError};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn loopback() -> &'static str {
