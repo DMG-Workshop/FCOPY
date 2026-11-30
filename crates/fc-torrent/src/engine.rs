@@ -13,6 +13,10 @@
 //! in [`TorrentEngine::list`] at once, with [`TorrentPhase::WaitingForMetadata`],
 //! and become ordinary transfers when the list arrives. With a `state_dir`, both
 //! the transfers and the waiting magnets survive a restart.
+//!
+//! With [`EngineConfig::bind_interface`], all of the session's traffic is bound to
+//! one network interface, such as a VPN's, and the engine refuses to start traffic
+//! while that interface is unavailable. See [`crate::interface`].
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -25,6 +29,8 @@ use librqbit::{
     SessionOptions, SessionPersistenceConfig, TorrentStatsState, create_torrent,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::interface::{self, BindingStatus, InterfaceState};
 
 /// Ids at or above this belong to magnets still waiting for metadata. The
 /// session's own ids are small counters, so the two ranges never meet.
@@ -39,6 +45,18 @@ pub enum TorrentError {
     Engine(String),
     #[error("no transfer with id {0}")]
     NotFound(usize),
+    #[error("binding BitTorrent to a network interface is not supported on this system")]
+    BindUnsupported,
+    #[error("{0}")]
+    InterfaceName(String),
+    #[error(
+        "BitTorrent is bound to {0}, which is not available. Connect the VPN that creates it, then try again"
+    )]
+    InterfaceMissing(String),
+    #[error(
+        "BitTorrent is bound to {0}, which was recreated since BitTorrent started. Restart BitTorrent to use it"
+    )]
+    InterfaceReplaced(String),
 }
 
 impl From<anyhow::Error> for TorrentError {
@@ -67,6 +85,10 @@ pub struct EngineConfig {
     pub dht: bool,
     /// Announce to the trackers listed in a torrent. Off by default.
     pub trackers: bool,
+    /// Bind all BitTorrent traffic to this network interface, such as a VPN's
+    /// (`wg0`, `tun0`, `utun3`). The interface must exist when the engine starts.
+    /// `None` uses whatever route the system picks. Linux and macOS only.
+    pub bind_interface: Option<String>,
 }
 
 impl EngineConfig {
@@ -77,6 +99,7 @@ impl EngineConfig {
             listen_port: None,
             dht: false,
             trackers: false,
+            bind_interface: None,
         }
     }
 }
@@ -192,12 +215,41 @@ pub struct TorrentEngine {
     pending: PendingList,
     next_pending: AtomicUsize,
     pending_file: Option<PathBuf>,
+    /// The interface the session is bound to, and its index when it started.
+    binding: Option<(String, u32)>,
+}
+
+/// The kill switch: traffic may start only while the bound interface is the one the
+/// session started with.
+fn require_interface(name: &str, state: InterfaceState) -> Result<(), TorrentError> {
+    match state {
+        InterfaceState::Present => Ok(()),
+        InterfaceState::Missing => Err(TorrentError::InterfaceMissing(name.to_owned())),
+        InterfaceState::Replaced => Err(TorrentError::InterfaceReplaced(name.to_owned())),
+    }
+}
+
+/// Checks the requested interface and returns it with its index. Refused on systems
+/// where the engine cannot bind, and when the interface does not exist.
+fn resolve_binding(name: &str) -> Result<(String, u32), TorrentError> {
+    if !interface::BINDING_SUPPORTED {
+        return Err(TorrentError::BindUnsupported);
+    }
+    interface::validate_name(name).map_err(TorrentError::InterfaceName)?;
+    let index =
+        interface::index_of(name).ok_or_else(|| TorrentError::InterfaceMissing(name.to_owned()))?;
+    Ok((name.to_owned(), index))
 }
 
 impl TorrentEngine {
     /// Start a session. Must be called from inside a Tokio runtime. With a
     /// `state_dir`, transfers and waiting magnets saved by an earlier run come back.
     pub async fn start(config: EngineConfig) -> Result<Self, TorrentError> {
+        let binding = config
+            .bind_interface
+            .as_deref()
+            .map(resolve_binding)
+            .transpose()?;
         let listen = config.listen_port.map(|port| ListenerOptions {
             mode: ListenerMode::TcpOnly,
             listen_addr: SocketAddr::from(([0, 0, 0, 0], port)),
@@ -214,6 +266,7 @@ impl TorrentEngine {
             disable_trackers: !config.trackers,
             persistence,
             listen,
+            bind_device_name: binding.as_ref().map(|(name, _)| name.clone()),
             ..Default::default()
         };
         let session = Session::new_with_opts(config.output_dir, options).await?;
@@ -222,6 +275,7 @@ impl TorrentEngine {
             pending: Arc::new(Mutex::new(Vec::new())),
             next_pending: AtomicUsize::new(PENDING_ID_BASE),
             pending_file: config.state_dir.map(|d| d.join(PENDING_FILE)),
+            binding,
         };
         for saved in load_saved(engine.pending_file.as_deref())? {
             let opts = AddOptions {
@@ -232,6 +286,24 @@ impl TorrentEngine {
             engine.spawn_magnet(&saved.magnet, opts)?;
         }
         Ok(engine)
+    }
+
+    /// The interface the session is bound to and its state now, or `None` when the
+    /// session is not bound. A UI shows this so the user knows whether traffic can flow.
+    pub fn binding(&self) -> Option<BindingStatus> {
+        self.binding.as_ref().map(|(name, index)| BindingStatus {
+            interface: name.clone(),
+            state: interface::state(name, *index),
+        })
+    }
+
+    /// Refuses to start traffic while the bound interface is unavailable. Without a
+    /// binding, everything is allowed.
+    fn kill_switch(&self) -> Result<(), TorrentError> {
+        match &self.binding {
+            None => Ok(()),
+            Some((name, index)) => require_interface(name, interface::state(name, *index)),
+        }
     }
 
     /// The TCP address peers can connect to, if listening.
@@ -266,6 +338,9 @@ impl TorrentEngine {
         magnet: &str,
         opts: AddOptions,
     ) -> Result<usize, TorrentError> {
+        if !opts.paused {
+            self.kill_switch()?;
+        }
         self.spawn_magnet(magnet, opts)
     }
 
@@ -419,6 +494,9 @@ impl TorrentEngine {
         bytes: Vec<u8>,
         opts: AddOptions,
     ) -> Result<usize, TorrentError> {
+        if !opts.paused {
+            self.kill_switch()?;
+        }
         let options = AddTorrentOptions {
             paused: opts.paused,
             overwrite: true,
@@ -486,6 +564,7 @@ impl TorrentEngine {
     }
 
     pub async fn resume(&self, id: usize) -> Result<(), TorrentError> {
+        self.kill_switch()?;
         if id >= PENDING_ID_BASE {
             let waiting = {
                 let mut list = lock(&self.pending);
@@ -722,5 +801,59 @@ fn status_of(id: usize, handle: &librqbit::ManagedTorrent) -> TorrentStatus {
         uploaded_bytes: stats.uploaded_bytes,
         live_peers: live.map(|l| l.snapshot.peer_stats.live).unwrap_or(0),
         error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_kill_switch_lets_traffic_start_only_on_the_original_interface() {
+        assert!(require_interface("wg0", InterfaceState::Present).is_ok());
+        assert!(matches!(
+            require_interface("wg0", InterfaceState::Missing),
+            Err(TorrentError::InterfaceMissing(n)) if n == "wg0"
+        ));
+        assert!(matches!(
+            require_interface("wg0", InterfaceState::Replaced),
+            Err(TorrentError::InterfaceReplaced(n)) if n == "wg0"
+        ));
+    }
+
+    #[test]
+    fn a_binding_to_an_interface_that_does_not_exist_is_refused() {
+        let result = resolve_binding("fcopy-nope0");
+        if interface::BINDING_SUPPORTED {
+            assert!(matches!(result, Err(TorrentError::InterfaceMissing(n)) if n == "fcopy-nope0"));
+        } else {
+            assert!(matches!(result, Err(TorrentError::BindUnsupported)));
+        }
+    }
+
+    #[test]
+    fn a_malformed_interface_name_is_refused_before_lookup() {
+        if interface::BINDING_SUPPORTED {
+            assert!(matches!(
+                resolve_binding("wg 0"),
+                Err(TorrentError::InterfaceName(_))
+            ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_loopback_interface_resolves_to_its_index() {
+        let (name, index) = resolve_binding("lo").unwrap();
+        assert_eq!(name, "lo");
+        assert_eq!(Some(index), interface::index_of("lo"));
+    }
+
+    #[test]
+    fn the_messages_say_what_to_do() {
+        let missing = TorrentError::InterfaceMissing("wg0".into()).to_string();
+        assert!(missing.contains("wg0") && missing.contains("Connect the VPN"));
+        let replaced = TorrentError::InterfaceReplaced("wg0".into()).to_string();
+        assert!(replaced.contains("Restart BitTorrent"));
     }
 }
