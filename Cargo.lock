@@ -1569,6 +1569,7 @@ name = "fc-torrent"
 version = "0.1.2"
 dependencies = [
  "anyhow",
+ "libc",
  "librqbit",
  "serde",
  "serde_json",

@@ -15,15 +15,25 @@ crates/
   fc-cli/      `fcopy` binary (clap): copy / hash / check
   fc-gui/      `fcopy-gui` binary (egui 0.32): dashboard, queue, log drawer, decisions,
                desktop integration (--install-integration)
-  fc-remote/   IN PROGRESS: QUIC (quinn) remote transfer, SCRAM-Argon2 auth
+  fc-remote/   QUIC (quinn) remote transfer, SCRAM-Argon2 auth, discovery, history, recovery
   fc-torrent/  BitTorrent engine over librqbit; its own lane beside the copy queue
+  fc-agent/    `fcopy-agent` binary: the paired-PC service (init, serve, users, shares)
+  fc-web/      axum web console (HTTPS); read-only storage views only
+  fc-storage/  storage toolkit: disk inspection, SMART health, safety rules, wipe engine.
+               Writing to disks is behind the `storage-destructive` feature (off by
+               default) and runs only in the `fcopy-storage-worker` binary
 packaging/     .desktop/servicemenu/nemo, PKGBUILD, deb/rpm metadata (in fc-gui/Cargo.toml),
-               Windows manifest/.rc/.reg, macOS Info.plist + bundle README, icon
-docs/          PLATFORM.md (OS quirks guide), gui-screenshot.png
+               Windows manifest/.rc/.reg, macOS Info.plist + bundle README, icon,
+               linux/org.fcopy.storage.policy (polkit action for the storage worker)
+docs/          PLATFORM.md (OS quirks guide), decisions/ (product decisions, brand),
+               specs/ (pairing-v1), testing/ (manual checklists), gui-screenshot.png
 ```
 
-Dependency direction: `fc-cli`, `fc-gui` → `fc-remote` → `fc-engine`. Nothing
-depends upward; `fc-engine` must stay UI-free and sync.
+Dependency direction: `fc-cli`, `fc-gui`, `fc-web` → `fc-remote` → `fc-engine`;
+`fc-cli`, `fc-gui`, `fc-web` → `fc-storage` (no workspace dependencies). Nothing
+depends upward; `fc-engine` must stay UI-free and sync. Only `fc-gui` can enable
+`storage-destructive`; `fc-web` must never do so (product decision 2: the web
+dashboard is never destructive).
 
 ## Commands
 
@@ -45,10 +55,12 @@ and take screenshots with `import -window root`.
   **Windows (MSVC, Win 11) builds and passes** `cargo test --workspace` + clippy
   (117 tests; the rest are `cfg(unix)`). That first Windows run found read-back
   verify breaking on the `FILE_FLAG_NO_BUFFERING` handle (unaligned tail read),
-  now fixed. **macOS branches have still never been compiled**: first thing on a
-  Mac, `cargo test --workspace`. Affected: `fc-engine/src/platform/meta.rs`,
-  `cache.rs`, `fc-gui/src/integration.rs`, `fc-remote/src/config.rs` (dir helpers).
-  On Windows the GUI's runtime behavior (context menu, `.rc` embedding) is built but not exercised.
+  now fixed. **macOS is compiled and tested in CI** (since 2026-10-30): the `macos`
+  job in `.github/workflows/linux-release.yml` runs `cargo test --locked --workspace`
+  and clippy `-D warnings` on arm64 and Intel, then smoke-tests the DMG (signed
+  bundle, CLI read-back copy, GUI startup). Windows runs the same test and clippy
+  steps in CI. Interactive desktop integration (Explorer context menu, `.rc`
+  embedding, Finder Quick Actions, Dock drops) is built but not exercised.
 - Copies write `name.fcpart`, then fsync, then read-back verify (cache dropped),
   then metadata, then permissions **last** (Windows read-only cleanup), then an
   atomic rename.
@@ -180,6 +192,10 @@ Done since the handoff, each with tests:
   or browser-local `fcopy.appearance.v1`. Never send browser appearance to the host.
   `static/console.css` is authored CSS loaded after generated `static/app.css`;
   `appearance.js` loads before `app.js` to apply the initial palette before paint.
+  Rebuild `app.css` after changing classes in `index.html` or `app.js`, from inside
+  `crates/fc-web/static` (Tailwind also scans the folder it runs in; from the repo
+  root it picks up words in Rust sources):
+  `npm i --no-save --no-package-lock @tailwindcss/cli@4.3.3 tailwindcss@4.3.3 && npx tailwindcss -i src/app.css -o app.css --minify && rm -rf node_modules`
 - File conflicts: desktop/web default to Ask; Replace, Skip, Keep both, Compare and
   job-scoped apply-all work for local copies/uploads/downloads. Compare skips identical
   files and asks again for differences. CLI `--conflict` supports unattended policies.
@@ -230,3 +246,33 @@ Still open:
   cancels metadata discovery while preserving the row and id, and resume
   restarts discovery. Loopback coverage verifies this behavior.
 - The web console accepts a supplied PEM certificate chain and private key via `https_server_config_from_pem`; the serve example accepts `--tls-cert` and `--tls-key`. A real trusted certificate and DNS name still need to be provisioned by whoever deploys the console.
+
+## Storage toolkit status (fc-storage)
+
+Design records: `docs/decisions/0001-product-decisions.md` (internal disks excluded
+until Phase 5; web never destructive; Windows uses a separate service).
+
+Done, with tests:
+- Read-only on every build: Linux enumeration (sysfs, mountinfo, swaps), fail-closed
+  system-disk detection (`None` = unknown = refuse), SMART via `smartctl --json`,
+  safety rules (no serial, internal disk, system disk, protected paths, typed serial),
+  wipe engine over `RawIo` (Clear, ClearRandom, Dod3Pass, final verify pass), GPT plan
+  validation. `fcopy disks [--health]`; web `/api/storage/disks` and `/health`
+  (admin only, no serials) and a read-only Disks tab.
+- `storage-destructive` (Linux only): `O_DIRECT|O_EXCL` block writer, `sgdisk` and
+  `mkfs.*` with argument lists (never a shell), HMAC-sealed plans with expiry,
+  `fcopy-storage-worker` (audit record written before the first write, to
+  `/var/lib/fcopy/storage-audit.jsonl`), `worker_client` (pkexec), and the desktop
+  Disks tab that erases through it.
+- CI job `storage-destructive` (rust.yml) runs the loop-device suites as root;
+  they are opt-in locally with `FCOPY_LOOP_TESTS=1`.
+
+Not done or not verified:
+- The polkit password prompt and a real erase from the desktop: run
+  `docs/testing/storage-erase-ubuntu-26.04-desktop.md` on a desktop machine.
+  The policy refuses inactive (remote) sessions without a prompt.
+- Partition nodes: some kernels never create them for loop devices, so tests fall
+  back to offset loop devices; the partition-node path is untested.
+- No macOS or Windows writer yet (Windows: Phase 4 service). MBR (via `sfdisk`, devices
+  up to 2 TiB, at most 4 partitions) and GPT (via `sgdisk`) are both written on Linux.
+- Open owner decisions: target customer, SSD purge, pairing spec questions, brand.

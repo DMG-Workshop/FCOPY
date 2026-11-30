@@ -171,6 +171,9 @@ function fcopy() {
     torrents: [],
     torrentForm: { magnet: '', peers: '', file: null },
     torrentNotice: '',
+    // The interface BitTorrent is bound to (a VPN's), or null when it is not bound.
+    torrentBinding: null,
+    torrentBindingLoaded: false,
 
     async start() {
       this.previewAppearance();
@@ -274,6 +277,8 @@ function fcopy() {
       this.logs = [];
       this.selected = {};
       this.torrents = [];
+      this.torrentBinding = null;
+      this.torrentBindingLoaded = false;
       this.vpnTarget = '';
       this.conflictPolicy = 'ask';
       this.conflictAll = false;
@@ -547,7 +552,38 @@ function fcopy() {
 
     async torrentAct(t, verb) {
       const r = await this.api('POST', `/api/torrents/${t.id}/${verb}`);
-      if (!r.ok) this.notify(await errorText(r));
+      if (!r.ok) {
+        this.notify(await errorText(r));
+        // A refusal may be the kill switch; show the interface's state.
+        this.loadTorrentBinding();
+      }
+    },
+
+    async loadTorrentBinding() {
+      if (!this.isAdmin() || !this.torrentsEnabled) return;
+      const user = this.user;
+      try {
+        const r = await this.api('GET', '/api/torrents/binding');
+        if (this.user !== user) return;
+        this.torrentBinding = r.ok ? await r.json() : null;
+        this.torrentBindingLoaded = r.ok;
+      } catch {
+        if (this.user === user) this.torrentBindingLoaded = false;
+      }
+    },
+
+    torrentBindingText() {
+      const b = this.torrentBinding;
+      if (!b) return 'Not bound: BitTorrent uses the normal connection.';
+      if (b.state === 'present') return `Bound to ${b.interface}: if it disconnects, BitTorrent traffic stops.`;
+      if (b.state === 'missing') return `${b.interface} is not available: BitTorrent traffic is stopped. Connect the VPN.`;
+      return `${b.interface} was recreated by the VPN: restart the console service to use it.`;
+    },
+
+    torrentBindingClass() {
+      const b = this.torrentBinding;
+      if (!b) return 'text-dim';
+      return b.state === 'present' ? 'text-ok' : 'text-bad';
     },
 
     async removeTorrent(t, deleteFiles) {
@@ -587,6 +623,7 @@ function fcopy() {
         this.closeModal();
       } else {
         this.torrentNotice = await errorText(r);
+        this.loadTorrentBinding();
       }
     },
 
@@ -800,6 +837,11 @@ function fcopy() {
       }
       if (m === 'history') await this.loadHistory();
       if (m === 'disks') await this.loadDisks();
+      if (m === 'torrent') {
+        await this.loadTorrentBinding();
+        // The VPN can drop at any time; keep the status current while the tab is open.
+        this.clientTimer = setInterval(() => this.loadTorrentBinding(), 10000);
+      }
       if (m === 'recovery') await this.loadRecovery();
     },
 

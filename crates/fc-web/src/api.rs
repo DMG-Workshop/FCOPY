@@ -18,7 +18,7 @@ use serde_json::json;
 use fc_engine::{ErrorPolicy, JobId, JobInfo, RetryPolicy, TransferRequest};
 use fc_remote::backend::{PullBackend, RemoteBackend};
 use fc_remote::client::{ClientError, Connector, RemoteSpec, Session};
-use fc_torrent::{TorrentEngine, TorrentError};
+use fc_torrent::{InterfaceState, TorrentEngine, TorrentError};
 
 use crate::auth::{self, AuthError, Principal, Role, SESSION_COOKIE};
 use crate::telemetry::{JobDto, TorrentDto};
@@ -811,8 +811,38 @@ fn engine(s: &AppState) -> Result<&TorrentEngine, ApiError> {
 fn torrent_error(e: TorrentError) -> ApiError {
     match e {
         TorrentError::NotFound(_) => ApiError::NotFound,
+        // The kill switch: the bound interface (a VPN's) is down, so nothing starts.
+        e @ (TorrentError::InterfaceMissing(_) | TorrentError::InterfaceReplaced(_)) => {
+            ApiError::Remote(StatusCode::CONFLICT, e.to_string())
+        }
         other => ApiError::Remote(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
     }
+}
+
+/// The interface BitTorrent is bound to, and whether traffic can flow through it.
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct BindingDto {
+    pub interface: String,
+    /// `present`, `missing` (traffic is stopped), or `replaced` (the VPN recreated
+    /// the interface; restart the service to use it).
+    pub state: &'static str,
+}
+
+/// `GET /api/torrents/binding`: the binding, or `null` when BitTorrent is not bound.
+/// Admin only, because the interface name describes the host's network.
+pub async fn torrent_binding(
+    State(s): State<Arc<AppState>>,
+    p: Principal,
+) -> Result<Json<Option<BindingDto>>, ApiError> {
+    require_admin(&p)?;
+    Ok(Json(engine(&s)?.binding().map(|b| BindingDto {
+        interface: b.interface,
+        state: match b.state {
+            InterfaceState::Present => "present",
+            InterfaceState::Missing => "missing",
+            InterfaceState::Replaced => "replaced",
+        },
+    })))
 }
 
 pub async fn list_torrents(
@@ -946,4 +976,31 @@ pub async fn remove_torrent(
         .await
         .map_err(torrent_error)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_kill_switch_answers_conflict_with_what_to_do() {
+        for e in [
+            TorrentError::InterfaceMissing("wg0".into()),
+            TorrentError::InterfaceReplaced("wg0".into()),
+        ] {
+            let text = e.to_string();
+            match torrent_error(e) {
+                ApiError::Remote(status, message) => {
+                    assert_eq!(status, StatusCode::CONFLICT);
+                    assert_eq!(message, text);
+                    assert!(message.contains("wg0"));
+                }
+                _ => panic!("the kill switch must answer 409"),
+            }
+        }
+        assert!(matches!(
+            torrent_error(TorrentError::NotFound(3)),
+            ApiError::NotFound
+        ));
+    }
 }

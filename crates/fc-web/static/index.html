@@ -119,6 +119,7 @@
         <div class="flex flex-wrap items-center gap-2" x-show="mode === 'torrent'" x-cloak>
           <span class="font-mono text-[11px] text-dim">Downloads and seeds on this machine</span>
           <button class="btn-ghost h-7 px-2.5" @click="openModal('torrent')">Add magnet or file</button>
+          <span x-show="torrentBindingLoaded" role="status" class="font-mono text-[11px]" :class="torrentBindingClass()" x-text="torrentBindingText()"></span>
         </div>
         <input x-show="mode === 'local'" x-model="search" placeholder="Search name or path" aria-label="Search transfers"
                class="field h-7 w-full font-mono sm:w-56">

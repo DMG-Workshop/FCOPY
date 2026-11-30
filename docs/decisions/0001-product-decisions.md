@@ -19,13 +19,22 @@ Decisions 4 and 6 were confirmed as a set, but the proposal did not attach a
 recommendation to either. They need a named owner's explicit answer before Phase 5
 planning starts.
 
-## Status: on hold
+## Status: resolved
 
 ### macOS compile and test (Phase 1 exit criterion)
 
 - **What:** `cargo test --workspace` and clippy on macOS. The macOS branches in
   `fc-engine` (`platform/meta.rs`, `cache.rs`), `fc-gui` (`integration.rs`), and
-  `fc-remote` (`config.rs`) have never been compiled.
-- **Why on hold:** requires a Mac, which is not available in this environment.
-- **Effect:** Phase 1 cannot be formally closed. Phase 4 macOS work is blocked behind it.
-- **Resume when:** a Mac is available. Run `cargo test --workspace` first.
+  `fc-remote` (`config.rs`) had never been compiled.
+- **Resolved by CI** (since 2026-10-30, commit `625d5c0`): the `macos` job in
+  `.github/workflows/linux-release.yml` runs `cargo test --locked --workspace` and
+  `cargo clippy --locked --workspace --all-targets -- -D warnings` on `macos-15`
+  (arm64) and `macos-15-intel`. It then builds the DMG and runs
+  `packaging/macos/smoke-test.sh`, which verifies the bundle signature, runs a CLI copy
+  with read-back verification, and checks that the GUI starts and stays up. Both
+  runners passed on PRs #6 and #7.
+- **Effect:** the Phase 1 macOS compile criterion is met, and Phase 4 macOS work is no
+  longer blocked behind it.
+- **Still not covered on macOS:** Finder integration and Dock or "Open With" drops
+  (see `packaging/macos/README.md`), and interactive GUI behavior beyond startup.
+  `fc-storage` has no macOS writer yet.

@@ -9,7 +9,7 @@ use std::time::Duration;
 use clap::Parser;
 use fc_engine::{Queue, QueueConfig};
 use fc_remote::tls::{Identity, https_server_config, https_server_config_from_pem};
-use fc_torrent::{EngineConfig, TorrentEngine};
+use fc_torrent::{EngineConfig, TorrentEngine, TorrentError};
 use fc_web::auth::{Role, UserStore};
 use fc_web::https::{PeerAddr, TlsListener};
 use fc_web::{Config, build, router};
@@ -36,6 +36,11 @@ struct Args {
     torrent_dht: bool,
     #[arg(long)]
     torrent_trackers: bool,
+    /// Bind all BitTorrent traffic to this network interface, such as a VPN's
+    /// (`wg0`, `tun0`). If it is missing at startup, BitTorrent stays off and copies
+    /// still run. Linux and macOS only.
+    #[arg(long, env = "FCOPY_TORRENT_INTERFACE")]
+    torrent_interface: Option<String>,
 }
 
 fn bootstrap(
@@ -102,15 +107,25 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let torrents = if args.no_torrents {
         None
     } else {
-        Some(
-            TorrentEngine::start(EngineConfig {
-                state_dir: Some(config.join("torrents")),
-                dht: args.torrent_dht,
-                trackers: args.torrent_trackers,
-                ..EngineConfig::new(root.join("BitTorrent"))
-            })
-            .await?,
-        )
+        match TorrentEngine::start(EngineConfig {
+            state_dir: Some(config.join("torrents")),
+            dht: args.torrent_dht,
+            trackers: args.torrent_trackers,
+            bind_interface: args.torrent_interface.clone(),
+            ..EngineConfig::new(root.join("BitTorrent"))
+        })
+        .await
+        {
+            Ok(engine) => Some(engine),
+            // The VPN is not up yet. Fail closed for BitTorrent only: copies still run.
+            Err(e @ TorrentError::InterfaceMissing(_)) => {
+                eprintln!(
+                    "warning: BitTorrent is off. {e} Restart the service once the VPN is up."
+                );
+                None
+            }
+            Err(e) => return Err(e.into()),
+        }
     };
     let state = build(
         queue,

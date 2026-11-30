@@ -32,7 +32,7 @@ jobs:
     - name: Install storage tools
       run: |
         sudo apt-get update
-        sudo apt-get install -y gdisk exfatprogs dosfstools ntfs-3g e2fsprogs smartmontools util-linux
+        sudo apt-get install -y gdisk fdisk exfatprogs dosfstools ntfs-3g e2fsprogs smartmontools util-linux
     - name: Lint the destructive feature
       run: cargo clippy -p fc-storage --all-targets --features storage-destructive -- -D warnings
     - name: Unit tests with the destructive feature
