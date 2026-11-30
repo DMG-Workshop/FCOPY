@@ -13,12 +13,14 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::linux::LinuxSysfs;
-use crate::linux_tools::{Span, Tool, layout, partition_path, sgdisk_args};
+use crate::linux_tools::{
+    Span, Tool, layout, partition_path, sfdisk_script, sfdisk_tool, sgdisk_args,
+};
 use crate::model::DiskIdentity;
-use crate::plan::TablePlan;
+use crate::plan::{TablePlan, TableStyle};
 use crate::platform::{ExclusiveDisk, OsError, PartitionRef, Platform};
 use crate::wipe::RawIo;
 
@@ -144,16 +146,38 @@ pub fn map_open_error(e: io::Error) -> OsError {
 
 /// Runs an external tool with an argument list. There is no shell.
 pub fn run_tool(tool: &Tool) -> Result<(), OsError> {
-    let out = Command::new(tool.program)
+    run_tool_with_input(tool, None)
+}
+
+/// Runs an external tool with an argument list, writing `input` to its stdin when
+/// given. There is no shell.
+pub fn run_tool_with_input(tool: &Tool, input: Option<&str>) -> Result<(), OsError> {
+    let spawn_error = |e: io::Error| {
+        if e.kind() == io::ErrorKind::NotFound {
+            OsError::Other(format!("{} is not installed", tool.program))
+        } else {
+            OsError::Other(format!("cannot run {}: {e}", tool.program))
+        }
+    };
+    let mut child = Command::new(tool.program)
         .args(&tool.args)
-        .output()
-        .map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                OsError::Other(format!("{} is not installed", tool.program))
-            } else {
-                OsError::Other(format!("cannot run {}: {e}", tool.program))
-            }
-        })?;
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(spawn_error)?;
+    if let Some(text) = input {
+        // Dropping stdin at the end of this block closes it, so the tool sees the end.
+        let mut stdin = child.stdin.take().expect("stdin was piped");
+        stdin
+            .write_all(text.as_bytes())
+            .map_err(|e| OsError::Other(format!("cannot write to {}: {e}", tool.program)))?;
+    }
+    let out = child.wait_with_output().map_err(spawn_error)?;
     if out.status.success() {
         Ok(())
     } else {
@@ -235,12 +259,20 @@ impl ExclusiveDisk for LinuxExclusive {
     fn commit_table(&mut self, table: &TablePlan) -> Result<(), OsError> {
         let spans = layout(table, RawIo::size(&self.dev), RawIo::block_size(&self.dev))
             .map_err(|e| OsError::Other(e.to_string()))?;
-        let mut args = sgdisk_args(&spans);
-        args.push(self.os_path.clone());
-        run_tool(&Tool {
-            program: "sgdisk",
-            args,
-        })?;
+        match table.style {
+            TableStyle::Gpt => {
+                let mut args = sgdisk_args(&spans);
+                args.push(self.os_path.clone());
+                run_tool(&Tool {
+                    program: "sgdisk",
+                    args,
+                })?;
+            }
+            TableStyle::Mbr => run_tool_with_input(
+                &sfdisk_tool(&self.os_path),
+                Some(&sfdisk_script(table, &spans)),
+            )?,
+        }
         self.spans = spans;
         Ok(())
     }

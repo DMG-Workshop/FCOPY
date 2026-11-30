@@ -1,7 +1,7 @@
-//! Pure builders for the external tools the Linux writer runs: `sgdisk` for the
-//! partition table, and the `mkfs` family for filesystems. Nothing here runs a
-//! program. The writer passes these argument lists straight to `Command`, never
-//! through a shell, and the tests check the lists exactly.
+//! Pure builders for the external tools the Linux writer runs: `sgdisk` for GPT
+//! tables, `sfdisk` for MBR tables, and the `mkfs` family for filesystems. Nothing
+//! here runs a program. The writer passes these argument lists straight to
+//! `Command`, never through a shell, and the tests check the lists exactly.
 
 use crate::plan::{FsKind, PlanError, SizeSpec, TablePlan, TableStyle, validate};
 
@@ -10,18 +10,18 @@ pub const SECTOR: u64 = 512;
 /// The first partition starts at 1 MiB, which keeps partitions aligned on flash and on
 /// Advanced Format disks. The alignment unit is also 1 MiB.
 pub const ALIGN_SECTORS: u64 = 2048;
-/// The first usable LBA after the protective MBR and the primary GPT.
+/// The first usable LBA: after the protective MBR and primary GPT, or after the MBR.
 pub const FIRST_USABLE: u64 = 2048;
 /// Sectors reserved at the end for the backup entries (32) and the backup header (1),
 /// plus one more so that the last usable LBA is `total - GPT_TAIL`.
 pub const GPT_TAIL: u64 = 34;
+/// Sectors an MBR entry can address.
+const MBR_SECTORS: u64 = 1 << 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LayoutError {
     #[error(transparent)]
     Plan(#[from] PlanError),
-    #[error("only GPT tables are written by the Linux writer")]
-    MbrNotSupported,
     #[error("the Linux writer needs 512-byte logical blocks")]
     BlockSize,
     #[error("partition {0} does not fit on the device")]
@@ -45,21 +45,22 @@ fn align_down(x: u64, unit: u64) -> u64 {
     x / unit * unit
 }
 
-/// Lays the partitions out on a GPT disk. Every partition starts and ends on a
-/// 1 MiB boundary, except the last one, which ends at the last aligned usable LBA.
+/// Lays the partitions out. Every partition starts on a 1 MiB boundary and has a
+/// size that is a whole number of 1 MiB units. A `Remaining` partition ends on the
+/// last 1 MiB boundary that is still usable: GPT keeps its backup at the end of the
+/// disk, and MBR has no backup, so it can use the disk up to the last sector.
 pub fn layout(table: &TablePlan, device_bytes: u64, block: u32) -> Result<Vec<Span>, LayoutError> {
-    if table.style != TableStyle::Gpt {
-        return Err(LayoutError::MbrNotSupported);
-    }
     if block != 512 {
         return Err(LayoutError::BlockSize);
     }
     validate(table, device_bytes)?;
 
     let total = device_bytes / SECTOR;
-    let last_usable = total
-        .checked_sub(GPT_TAIL)
-        .ok_or(LayoutError::DoesNotFit(0))?;
+    let tail = match table.style {
+        TableStyle::Gpt => GPT_TAIL,
+        TableStyle::Mbr => 1,
+    };
+    let last_usable = total.checked_sub(tail).ok_or(LayoutError::DoesNotFit(0))?;
 
     let mut spans = Vec::with_capacity(table.partitions.len());
     let mut next = FIRST_USABLE;
@@ -77,6 +78,11 @@ pub fn layout(table: &TablePlan, device_bytes: u64, block: u32) -> Result<Vec<Sp
                 .ok_or(LayoutError::DoesNotFit(index))?,
         };
         if end > last_usable || end < next {
+            return Err(LayoutError::DoesNotFit(index));
+        }
+        // MBR stores each start and length in 32 bits. `validate` already limits the
+        // device to 2 TiB, so this holds; it is checked again because the format needs it.
+        if table.style == TableStyle::Mbr && end >= MBR_SECTORS {
             return Err(LayoutError::DoesNotFit(index));
         }
         spans.push(Span {
@@ -104,6 +110,46 @@ pub fn sgdisk_args(spans: &[Span]) -> Vec<String> {
         args.push(format!("--typecode={}:0700", span.index));
     }
     args
+}
+
+/// The MBR partition type for a filesystem. FAT32 uses 0x0C (FAT32 with LBA), which
+/// cameras and car stereos expect. exFAT and NTFS share 0x07, and ext4 uses 0x83 (Linux).
+pub fn mbr_type(fs: FsKind) -> &'static str {
+    match fs {
+        FsKind::Fat32 => "c",
+        FsKind::ExFat | FsKind::Ntfs => "7",
+        FsKind::Ext4 => "83",
+    }
+}
+
+/// The script `sfdisk` reads on stdin to create an MBR table with these partitions.
+/// It holds only numbers and fixed type codes: labels never appear in it, so user
+/// text cannot change its meaning. `spans` comes from `layout` for the same table.
+pub fn sfdisk_script(table: &TablePlan, spans: &[Span]) -> String {
+    let mut script = String::from("label: dos\nunit: sectors\n\n");
+    for (span, spec) in spans.iter().zip(&table.partitions) {
+        script.push_str(&format!(
+            "start={}, size={}, type={}\n",
+            span.start,
+            span.end - span.start + 1,
+            mbr_type(spec.fs)
+        ));
+    }
+    script
+}
+
+/// The `sfdisk` invocation for `device`; the script goes on stdin. The writer holds
+/// the disk exclusively and re-reads the table itself, so `sfdisk` must not check
+/// whether the device is in use or ask the kernel to re-read it.
+pub fn sfdisk_tool(device: &str) -> Tool {
+    Tool {
+        program: "sfdisk",
+        args: vec![
+            "--no-reread".into(),
+            "--no-tell-kernel".into(),
+            device.to_owned(),
+        ],
+    }
 }
 
 /// A program and its arguments.
@@ -216,18 +262,105 @@ mod tests {
         );
     }
 
+    fn mbr(parts: Vec<PartitionSpec>) -> TablePlan {
+        TablePlan {
+            style: TableStyle::Mbr,
+            partitions: parts,
+        }
+    }
+
     #[test]
-    fn mbr_and_non_512_blocks_are_refused() {
-        let mut table = gpt(vec![part(SizeSpec::Remaining, FsKind::ExFat, "X")]);
-        table.style = TableStyle::Mbr;
+    fn non_512_blocks_are_refused() {
+        let table = gpt(vec![part(SizeSpec::Remaining, FsKind::ExFat, "X")]);
+        assert_eq!(layout(&table, 64 * MIB, 4096), Err(LayoutError::BlockSize));
+        let table = mbr(vec![part(SizeSpec::Remaining, FsKind::ExFat, "X")]);
+        assert_eq!(layout(&table, 64 * MIB, 4096), Err(LayoutError::BlockSize));
+    }
+
+    #[test]
+    fn an_mbr_layout_uses_the_disk_up_to_its_last_sector() {
+        let table = mbr(vec![
+            part(SizeSpec::Bytes(40 * MIB), FsKind::Fat32, "CAM"),
+            part(SizeSpec::Remaining, FsKind::ExFat, "DATA"),
+        ]);
+        let spans = layout(&table, 64 * MIB, 512).unwrap();
         assert_eq!(
-            layout(&table, 64 * MIB, 512),
-            Err(LayoutError::MbrNotSupported)
+            spans,
+            vec![
+                Span {
+                    index: 1,
+                    start: 2048,
+                    end: 83967
+                },
+                // 131072 sectors in total. MBR keeps no backup, so the last partition
+                // ends on the last sector, which is also a 1 MiB boundary.
+                Span {
+                    index: 2,
+                    start: 83968,
+                    end: 131071
+                },
+            ]
         );
-        let gpt_table = gpt(vec![part(SizeSpec::Remaining, FsKind::ExFat, "X")]);
+    }
+
+    #[test]
+    fn an_mbr_on_a_device_larger_than_two_tib_is_refused() {
+        let table = mbr(vec![part(SizeSpec::Remaining, FsKind::ExFat, "X")]);
         assert_eq!(
-            layout(&gpt_table, 64 * MIB, 4096),
-            Err(LayoutError::BlockSize)
+            layout(&table, crate::plan::MBR_MAX_BYTES + MIB, 512),
+            Err(LayoutError::Plan(PlanError::MbrDeviceTooLarge))
+        );
+        // At exactly 2 TiB the last sector is LBA 2^32 - 1, which still fits.
+        let spans = layout(&table, crate::plan::MBR_MAX_BYTES, 512).unwrap();
+        assert_eq!(spans[0].end, (1u64 << 32) - 1);
+    }
+
+    #[test]
+    fn the_sfdisk_script_holds_only_numbers_and_type_codes() {
+        let table = mbr(vec![
+            part(SizeSpec::Bytes(40 * MIB), FsKind::Fat32, "CAM"),
+            part(SizeSpec::Remaining, FsKind::ExFat, "size=1, type=83"),
+        ]);
+        let spans = vec![
+            Span {
+                index: 1,
+                start: 2048,
+                end: 83967,
+            },
+            Span {
+                index: 2,
+                start: 83968,
+                end: 131071,
+            },
+        ];
+        assert_eq!(
+            sfdisk_script(&table, &spans),
+            "label: dos\nunit: sectors\n\n\
+             start=2048, size=81920, type=c\n\
+             start=83968, size=47104, type=7\n"
+        );
+    }
+
+    #[test]
+    fn each_filesystem_has_its_mbr_type() {
+        assert_eq!(mbr_type(FsKind::Fat32), "c");
+        assert_eq!(mbr_type(FsKind::ExFat), "7");
+        assert_eq!(mbr_type(FsKind::Ntfs), "7");
+        assert_eq!(mbr_type(FsKind::Ext4), "83");
+    }
+
+    #[test]
+    fn sfdisk_is_told_not_to_reread_or_check_the_busy_disk() {
+        assert_eq!(
+            sfdisk_tool("/dev/sdb"),
+            Tool {
+                program: "sfdisk",
+                args: vec![
+                    "--no-reread".into(),
+                    "--no-tell-kernel".into(),
+                    "/dev/sdb".into()
+                ]
+            }
         );
     }
 

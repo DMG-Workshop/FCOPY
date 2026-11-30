@@ -269,5 +269,6 @@ Not done or not verified:
   The policy refuses inactive (remote) sessions without a prompt.
 - Partition nodes: some kernels never create them for loop devices, so tests fall
   back to offset loop devices; the partition-node path is untested.
-- MBR tables are refused. No macOS or Windows writer yet (Windows: Phase 4 service).
+- No macOS or Windows writer yet (Windows: Phase 4 service). MBR (via `sfdisk`, devices
+  up to 2 TiB, at most 4 partitions) and GPT (via `sgdisk`) are both written on Linux.
 - Open owner decisions: target customer, SSD purge, pairing spec questions, brand.

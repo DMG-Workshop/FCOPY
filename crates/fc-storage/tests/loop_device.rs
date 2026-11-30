@@ -4,7 +4,7 @@
 //! tests exercise the real direct-I/O path, partition table writes and
 //! filesystem creation without touching any physical disk.
 //!
-//! They are opt-in, because they need root, `losetup`, `sgdisk`, `blkid`, and the
+//! They are opt-in, because they need root, `losetup`, `sgdisk`, `sfdisk`, `blkid`, and the
 //! `mkfs` tools for each filesystem. Run them with:
 //!
 //! ```text
@@ -36,7 +36,9 @@ fn enabled() -> bool {
     if std::env::var_os("FCOPY_LOOP_TESTS").is_some() {
         return true;
     }
-    eprintln!("skipped: set FCOPY_LOOP_TESTS=1 (needs root, losetup, sgdisk, blkid, mkfs tools)");
+    eprintln!(
+        "skipped: set FCOPY_LOOP_TESTS=1 (needs root, losetup, sgdisk, sfdisk, blkid, mkfs tools)"
+    );
     false
 }
 
@@ -154,27 +156,53 @@ fn attach_range(backing: &Path, offset: u64, size: u64) -> PathBuf {
     dev
 }
 
-/// Reads the table back with `sgdisk -p`, as (number, first LBA, last LBA).
-fn read_table(device: &str) -> Vec<(u32, u64, u64)> {
-    let out = Command::new("sgdisk")
-        .arg("-p")
-        .arg(device)
-        .output()
-        .expect("sgdisk must be installed");
-    assert!(out.status.success(), "sgdisk -p failed");
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| {
-            let f: Vec<&str> = line.split_whitespace().collect();
-            if f.len() < 3 {
-                return None;
-            }
-            Some((f[0].parse().ok()?, f[1].parse().ok()?, f[2].parse().ok()?))
-        })
-        .collect()
+/// A partition table as `sfdisk --json` reports it.
+struct OnDisk {
+    /// `gpt` or `dos`.
+    label: String,
+    /// (number, first LBA, last LBA) for each partition.
+    spans: Vec<(u32, u64, u64)>,
+    /// The type of each partition: a GUID for GPT, a hex code such as `c` for MBR.
+    types: Vec<String>,
 }
 
-/// Wipes the loop device, writes the table, checks it with `sgdisk -p`, releases the
+/// Reads the table back with `sfdisk --json`, which reads GPT and MBR alike.
+fn read_table(device: &str) -> OnDisk {
+    let out = Command::new("sfdisk")
+        .arg("--json")
+        .arg(device)
+        .output()
+        .expect("sfdisk must be installed");
+    assert!(
+        out.status.success(),
+        "sfdisk --json failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("sfdisk JSON");
+    let table = &json["partitiontable"];
+    let parts = table["partitions"].as_array().cloned().unwrap_or_default();
+    let mut spans = Vec::new();
+    let mut types = Vec::new();
+    for p in &parts {
+        // The node ends in the partition number: /dev/loop0p2 is partition 2.
+        let node = p["node"].as_str().expect("node");
+        let digits = node.len() - node.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        let index: u32 = node[node.len() - digits..]
+            .parse()
+            .expect("partition number");
+        let start = p["start"].as_u64().expect("start");
+        let size = p["size"].as_u64().expect("size");
+        spans.push((index, start, start + size - 1));
+        types.push(p["type"].as_str().expect("type").to_owned());
+    }
+    OnDisk {
+        label: table["label"].as_str().expect("label").to_owned(),
+        spans,
+        types,
+    }
+}
+
+/// Wipes the loop device, writes the table, checks it with `sfdisk --json`, releases the
 /// whole-disk claim, and formats each partition. This is the same order the pipeline uses.
 ///
 /// If the kernel creates partition nodes, they are used. If it does not, each
@@ -195,11 +223,16 @@ fn partition_and_format(lp: &Loop, table: &TablePlan) -> (Vec<String>, OffsetLoo
     drop(ex);
 
     let want: Vec<(u32, u64, u64)> = expected.iter().map(|s| (s.index, s.start, s.end)).collect();
+    let on_disk = read_table(&lp.device.display().to_string());
+    let want_label = match table.style {
+        TableStyle::Gpt => "gpt",
+        TableStyle::Mbr => "dos",
+    };
     assert_eq!(
-        read_table(&lp.device.display().to_string()),
-        want,
-        "the table on disk matches the layout"
+        on_disk.label, want_label,
+        "the table has the requested style"
     );
+    assert_eq!(on_disk.spans, want, "the table on disk matches the layout");
 
     let mut guard = OffsetLoops(Vec::new());
     let parts: Vec<PartitionRef> = match rescan {
@@ -395,6 +428,42 @@ fn a_gpt_table_is_written_and_each_partition_is_formatted() {
     assert_eq!(nodes.len(), 2);
     assert_eq!(blkid(&nodes[0], "TYPE"), "vfat");
     assert_eq!(blkid(&nodes[0], "LABEL"), "BOOT");
+    assert_eq!(blkid(&nodes[1], "TYPE"), "exfat");
+    assert_eq!(blkid(&nodes[1], "LABEL"), "DATA");
+}
+
+#[test]
+fn an_mbr_table_is_written_with_its_types_and_each_partition_is_formatted() {
+    if !enabled() {
+        return;
+    }
+    let lp = Loop::attach(64 * MIB, 0xAA);
+    let table = TablePlan {
+        style: TableStyle::Mbr,
+        partitions: vec![
+            PartitionSpec {
+                size: SizeSpec::Bytes(40 * MIB),
+                fs: FsKind::Fat32,
+                label: "CAMERA".into(),
+            },
+            PartitionSpec {
+                size: SizeSpec::Remaining,
+                fs: FsKind::ExFat,
+                label: "DATA".into(),
+            },
+        ],
+    };
+    let (nodes, _guard) = partition_and_format(&lp, &table);
+
+    let on_disk = read_table(&lp.device.display().to_string());
+    assert_eq!(on_disk.types, vec!["c", "7"], "FAT32 LBA, then exFAT");
+    assert_eq!(
+        on_disk.spans.last().map(|s| s.2),
+        Some(64 * MIB / 512 - 1),
+        "MBR keeps no backup, so the last partition reaches the last sector"
+    );
+    assert_eq!(blkid(&nodes[0], "TYPE"), "vfat");
+    assert_eq!(blkid(&nodes[0], "LABEL"), "CAMERA");
     assert_eq!(blkid(&nodes[1], "TYPE"), "exfat");
     assert_eq!(blkid(&nodes[1], "LABEL"), "DATA");
 }

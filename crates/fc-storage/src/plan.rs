@@ -22,6 +22,9 @@ pub enum TableStyle {
     Mbr,
 }
 
+/// The largest device an MBR table can describe: 2^32 sectors of 512 bytes (2 TiB).
+pub const MBR_MAX_BYTES: u64 = (1 << 32) * 512;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SizeSpec {
     /// Uses all remaining space. Only the last partition may use it.
@@ -50,6 +53,8 @@ pub enum PlanError {
     TooManyMbrPartitions,
     #[error("GPT allows at most 128 partitions")]
     TooManyGptPartitions,
+    #[error("MBR cannot describe a device larger than 2 TiB; use GPT")]
+    MbrDeviceTooLarge,
     #[error("only the last partition may use the remaining space")]
     RemainingNotLast,
     #[error("a partition cannot be zero bytes")]
@@ -98,6 +103,9 @@ pub fn validate(plan: &TablePlan, device_bytes: u64) -> Result<(), PlanError> {
         }
         TableStyle::Gpt if plan.partitions.len() > 128 => {
             return Err(PlanError::TooManyGptPartitions);
+        }
+        TableStyle::Mbr if device_bytes > MBR_MAX_BYTES => {
+            return Err(PlanError::MbrDeviceTooLarge);
         }
         _ => {}
     }
@@ -209,6 +217,18 @@ mod tests {
             validate(&plan(TableStyle::Mbr, five), 1 << 40),
             Err(PlanError::TooManyMbrPartitions)
         );
+    }
+
+    #[test]
+    fn mbr_is_refused_above_two_tib_and_accepted_at_it() {
+        let one = vec![part(SizeSpec::Remaining, FsKind::Fat32, "CAM")];
+        assert_eq!(
+            validate(&plan(TableStyle::Mbr, one.clone()), MBR_MAX_BYTES + 512),
+            Err(PlanError::MbrDeviceTooLarge)
+        );
+        assert!(validate(&plan(TableStyle::Mbr, one.clone()), MBR_MAX_BYTES).is_ok());
+        // GPT has no such limit.
+        assert!(validate(&plan(TableStyle::Gpt, one), MBR_MAX_BYTES * 4).is_ok());
     }
 
     #[test]
