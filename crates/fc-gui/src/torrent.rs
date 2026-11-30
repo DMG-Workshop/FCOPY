@@ -6,8 +6,10 @@
 //! of egui and tested headlessly; [`show`] only draws.
 //!
 //! BitTorrent can be bound to one network interface, such as the one a VPN app
-//! creates. The choice is saved in `torrent-network.toml`. If that file cannot be
-//! read, the engine stays off rather than starting unbound.
+//! creates, and peer discovery (DHT, trackers) can be turned on. Both choices are
+//! saved in `torrent-network.toml`. If that file cannot be read, the engine stays
+//! off rather than starting unbound. Discovery is off until the user turns it on,
+//! because it shows the user's IP address and downloads to other peers.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -135,6 +137,12 @@ pub struct NetworkSettings {
     /// Bind all BitTorrent traffic to this interface. `None` uses any route.
     #[serde(default)]
     pub bind_interface: Option<String>,
+    /// Find peers through the DHT. Needed by most magnet links.
+    #[serde(default)]
+    pub dht: bool,
+    /// Announce to the trackers a torrent lists.
+    #[serde(default)]
+    pub trackers: bool,
 }
 
 impl NetworkSettings {
@@ -202,6 +210,16 @@ pub fn binding_message(binding: Option<&BindingStatus>) -> (Tone, String) {
                 ),
             ),
         },
+    }
+}
+
+/// What to say after adding a transfer. With discovery off and no peer addresses
+/// given, nothing can be found, so the user is told how to fix it.
+pub fn added_notice(discovery_on: bool, peers_given: bool) -> String {
+    if discovery_on || peers_given {
+        "Added.".into()
+    } else {
+        "Added, but peer discovery is off, so it will wait. Turn on the DHT or trackers under Network, or give peer addresses.".into()
     }
 }
 
@@ -296,14 +314,17 @@ pub struct Torrents {
     form: TorrentForm,
     show_form: bool,
     notice: Option<String>,
-    /// Launch options, kept so the engine can be restarted.
-    dht: bool,
-    trackers: bool,
+    /// Launch options (`--torrent-dht`, `--torrent-trackers`). They turn discovery
+    /// on for this session whatever the saved settings say.
+    forced_dht: bool,
+    forced_trackers: bool,
     settings_path: PathBuf,
     /// The saved network choice the engine runs with.
     network: NetworkSettings,
-    /// The interface picked in the tab, applied with "Apply and restart".
+    /// The choices made in the tab, applied with "Apply and restart".
     choice: Option<String>,
+    choice_dht: bool,
+    choice_trackers: bool,
     interfaces: Vec<String>,
 }
 
@@ -315,8 +336,8 @@ impl Torrents {
 
     fn start_with(dht: bool, trackers: bool, settings_path: PathBuf) -> Torrents {
         let mut t = Torrents {
-            dht,
-            trackers,
+            forced_dht: dht,
+            forced_trackers: trackers,
             settings_path,
             interfaces: interface::list(),
             ..Default::default()
@@ -324,6 +345,8 @@ impl Torrents {
         match NetworkSettings::load_from(&t.settings_path) {
             Ok(network) => {
                 t.choice = network.bind_interface.clone();
+                t.choice_dht = network.dht;
+                t.choice_trackers = network.trackers;
                 t.network = network;
                 t.launch();
             }
@@ -337,8 +360,25 @@ impl Torrents {
         t
     }
 
+    fn dht_on(&self) -> bool {
+        self.forced_dht || self.network.dht
+    }
+
+    fn trackers_on(&self) -> bool {
+        self.forced_trackers || self.network.trackers
+    }
+
+    /// Whether the running engine can find peers by itself.
+    pub fn discovery_on(&self) -> bool {
+        self.dht_on() || self.trackers_on()
+    }
+
     fn launch(&mut self) {
-        match Lane::start(self.dht, self.trackers, self.network.bind_interface.clone()) {
+        match Lane::start(
+            self.dht_on(),
+            self.trackers_on(),
+            self.network.bind_interface.clone(),
+        ) {
             Ok(lane) => {
                 self.lane = Some(lane);
                 self.start_error = None;
@@ -355,10 +395,19 @@ impl Torrents {
         self.refresh();
     }
 
-    /// Save the picked interface and restart the engine with it.
+    /// Whether the choices in the tab differ from the saved settings.
+    fn network_changed(&self) -> bool {
+        self.choice != self.network.bind_interface
+            || self.choice_dht != self.network.dht
+            || self.choice_trackers != self.network.trackers
+    }
+
+    /// Save the choices made in the tab and restart the engine with them.
     fn apply_network(&mut self) {
         let next = NetworkSettings {
             bind_interface: self.choice.clone(),
+            dht: self.choice_dht,
+            trackers: self.choice_trackers,
         };
         if let Err(e) = next.save_to(&self.settings_path) {
             self.notice = Some(format!("The network choice was not saved: {e}"));
@@ -366,9 +415,17 @@ impl Torrents {
         }
         self.network = next;
         self.restart();
+        let discovery = match (self.dht_on(), self.trackers_on()) {
+            (true, true) => "DHT and trackers on",
+            (true, false) => "DHT on, trackers off",
+            (false, true) => "trackers on, DHT off",
+            (false, false) => "peer discovery off",
+        };
         self.notice = Some(match (&self.lane, &self.network.bind_interface) {
-            (Some(_), Some(name)) => format!("BitTorrent restarted, bound to {name}."),
-            (Some(_), None) => "BitTorrent restarted without a binding.".into(),
+            (Some(_), Some(name)) => {
+                format!("BitTorrent restarted, bound to {name}, with {discovery}.")
+            }
+            (Some(_), None) => format!("BitTorrent restarted, not bound, with {discovery}."),
             (None, _) => "Saved, but BitTorrent could not start. See above.".into(),
         });
     }
@@ -412,15 +469,18 @@ impl Torrents {
         let Some(lane) = &self.lane else { return };
         match self.form.request(&default_folder()) {
             Err(e) => self.notice = Some(e),
-            Ok(request) => match lane.add(request) {
-                Ok(_) => {
-                    self.form.magnet.clear();
-                    self.form.file.clear();
-                    self.notice = Some("Added.".into());
-                    self.refresh();
+            Ok(request) => {
+                let peers_given = !request.peers.is_empty();
+                match lane.add(request) {
+                    Ok(_) => {
+                        self.form.magnet.clear();
+                        self.form.file.clear();
+                        self.notice = Some(added_notice(self.discovery_on(), peers_given));
+                        self.refresh();
+                    }
+                    Err(e) => self.notice = Some(e),
                 }
-                Err(e) => self.notice = Some(e),
-            },
+            }
         }
     }
 }
@@ -469,6 +529,7 @@ pub fn show(ui: &mut egui::Ui, t: &mut Torrents) {
         ui.weak("No BitTorrent transfers. Add a magnet link or a .torrent file.");
         return;
     }
+    let discovery_on = t.discovery_on();
     let mut action: Option<(usize, Action)> = None;
     egui::ScrollArea::vertical().show(ui, |ui| {
         egui::Grid::new("torrent_rows")
@@ -488,7 +549,18 @@ pub fn show(ui: &mut egui::Ui, t: &mut Torrents) {
                     });
                     let phase = row.phase();
                     if phase == TorrentPhase::WaitingForMetadata {
-                        ui.weak("no file list yet");
+                        ui.vertical(|ui| {
+                            ui.weak("no file list yet");
+                            if !discovery_on {
+                                ui.colored_label(
+                                    warn(ui),
+                                    RichText::new(
+                                        "Peer discovery is off: turn it on under Network.",
+                                    )
+                                    .small(),
+                                );
+                            }
+                        });
                     } else {
                         ui.add(
                             egui::ProgressBar::new((row.percent() / 100.0) as f32)
@@ -560,10 +632,33 @@ enum Action {
 /// The binding status and the interface picker.
 fn network_section(ui: &mut egui::Ui, t: &mut Torrents) {
     ui.strong("Network");
-    if !BINDING_SUPPORTED {
-        ui.weak("Binding BitTorrent to a VPN interface is available on Linux and macOS. On this system, use your VPN app's own kill switch.");
-        return;
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Find peers");
+        ui.checkbox(&mut t.choice_dht, "through the DHT");
+        ui.checkbox(&mut t.choice_trackers, "by announcing to trackers");
+    });
+    if t.forced_dht || t.forced_trackers {
+        ui.weak("A launch option turned discovery on for this session.");
     }
+    ui.weak("Magnet links need the DHT or trackers to find peers, unless you give peer addresses. Both show your IP address and what you download to other peers and trackers; bind BitTorrent to a VPN where you can.");
+    if BINDING_SUPPORTED {
+        binding_controls(ui, t);
+    } else {
+        ui.weak("Binding BitTorrent to a VPN interface is available on Linux and macOS. On this system, use your VPN app's own kill switch.");
+    }
+    if ui
+        .add_enabled(
+            t.network_changed(),
+            egui::Button::new("Apply and restart BitTorrent"),
+        )
+        .clicked()
+    {
+        t.apply_network();
+    }
+}
+
+/// The binding status and the interface picker, where binding is supported.
+fn binding_controls(ui: &mut egui::Ui, t: &mut Torrents) {
     if t.lane.is_some() {
         let binding = t.binding();
         let (tone, text) = binding_message(binding.as_ref());
@@ -601,13 +696,6 @@ fn network_section(ui: &mut egui::Ui, t: &mut Torrents) {
             });
         if ui.button("Refresh list").clicked() {
             t.interfaces = interface::list();
-        }
-        let changed = t.choice != t.network.bind_interface;
-        if ui
-            .add_enabled(changed, egui::Button::new("Apply and restart BitTorrent"))
-            .clicked()
-        {
-            t.apply_network();
         }
     });
     ui.weak("Pick the interface your VPN app creates, such as wg0 or tun0 (utun on macOS). FCOPY does not start the VPN; while the interface is missing, BitTorrent traffic stays stopped.");
@@ -727,9 +815,65 @@ mod tests {
         );
         let bound = NetworkSettings {
             bind_interface: Some("wg0".into()),
+            ..Default::default()
         };
         bound.save_to(&path).unwrap();
         assert_eq!(NetworkSettings::load_from(&path).unwrap(), bound);
+    }
+
+    #[test]
+    fn discovery_choices_are_saved_and_older_files_load_with_discovery_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("torrent-network.toml");
+        // A file written before discovery could be chosen holds only the binding.
+        std::fs::write(&path, "bind_interface = \"wg0\"\n").unwrap();
+        let old = NetworkSettings::load_from(&path).unwrap();
+        assert_eq!(old.bind_interface.as_deref(), Some("wg0"));
+        assert!(!old.dht && !old.trackers);
+
+        let on = NetworkSettings {
+            bind_interface: None,
+            dht: true,
+            trackers: true,
+        };
+        on.save_to(&path).unwrap();
+        assert_eq!(NetworkSettings::load_from(&path).unwrap(), on);
+    }
+
+    #[test]
+    fn adding_without_discovery_or_peers_says_it_will_wait() {
+        assert_eq!(added_notice(true, false), "Added.");
+        assert_eq!(added_notice(false, true), "Added.");
+        let waiting = added_notice(false, false);
+        assert!(waiting.contains("peer discovery is off"), "{waiting}");
+        assert!(waiting.contains("under Network"), "{waiting}");
+    }
+
+    #[test]
+    fn launch_flags_turn_discovery_on_whatever_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        // A settings file that cannot be read keeps the engine off, so this test
+        // needs no network: only the discovery state is checked.
+        let path = dir.path().join("torrent-network.toml");
+        std::fs::write(&path, "not toml [").unwrap();
+        let plain = Torrents::start_with(false, false, path.clone());
+        assert!(!plain.discovery_on());
+        let forced = Torrents::start_with(true, false, path);
+        assert!(forced.discovery_on());
+    }
+
+    #[test]
+    fn a_changed_discovery_box_enables_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("torrent-network.toml");
+        std::fs::write(&path, "not toml [").unwrap();
+        let mut t = Torrents::start_with(false, false, path);
+        assert!(!t.network_changed());
+        t.choice_dht = true;
+        assert!(t.network_changed());
+        t.choice_dht = false;
+        t.choice_trackers = true;
+        assert!(t.network_changed());
     }
 
     #[test]
@@ -746,6 +890,7 @@ mod tests {
         let path = dir.path().join("torrent-network.toml");
         let bad_name = NetworkSettings {
             bind_interface: Some("wg 0".into()),
+            ..Default::default()
         };
         assert!(bad_name.save_to(&path).is_err());
         assert!(!path.exists());
@@ -767,6 +912,7 @@ mod tests {
         let path = dir.path().join("torrent-network.toml");
         NetworkSettings {
             bind_interface: Some("fcopy-nope0".into()),
+            ..Default::default()
         }
         .save_to(&path)
         .unwrap();
@@ -807,6 +953,7 @@ mod tests {
         let path = dir.path().join("torrent-network.toml");
         NetworkSettings {
             bind_interface: Some("fcopy-nope0".into()),
+            ..Default::default()
         }
         .save_to(&path)
         .unwrap();

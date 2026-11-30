@@ -235,14 +235,18 @@ Still open:
   holds the one-job worker until its download finishes. Web console: admin-only tab
   with magnet and .torrent add (optional peer addresses), pause, resume, remove,
   delete data; rows arrive in telemetry frames. Desktop: BitTorrent tab in
-  fc-gui/src/torrent.rs, on its own runtime, with a save-folder field per transfer
-  (the tab is disabled only if the engine fails to start).
+  fc-gui/src/torrent.rs, on its own runtime, with a save-folder field per transfer.
+  When the engine fails to start, the tab reads "BitTorrent (off)" and shows the
+  error with Retry and the Network settings.
   A magnet is listed at once as "waiting for peers", keeps its id when its file
   list arrives, and both transfers and waiting magnets survive a restart when a
   state directory is given (librqbit persistence plus pending-magnets.json).
-  DHT and tracker announces remain off by default for privacy; the desktop app
-  and web serve example expose explicit `--torrent-dht` and
-  `--torrent-trackers` startup opt-ins. Waiting magnets can be paused; this
+  DHT and tracker announces remain off by default for privacy. The desktop
+  BitTorrent tab's Network section saves them (with the VPN interface binding) in
+  `torrent-network.toml`; `--torrent-dht`/`--torrent-trackers` force them on for one
+  session. The web server and serve example take the same flags. With discovery off,
+  adding without peer addresses says the transfer will wait, and waiting magnets
+  say how to turn discovery on. Binding: `fc-torrent::interface`, Linux and macOS. Waiting magnets can be paused; this
   cancels metadata discovery while preserving the row and id, and resume
   restarts discovery. Loopback coverage verifies this behavior.
 - The web console accepts a supplied PEM certificate chain and private key via `https_server_config_from_pem`; the serve example accepts `--tls-cert` and `--tls-key`. A real trusted certificate and DNS name still need to be provisioned by whoever deploys the console.
