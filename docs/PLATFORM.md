@@ -3,11 +3,13 @@
 How fcopy deals with the parts of file copying that differ between operating
 systems, and where each piece lives in the code.
 
-> **Verification status.** Linux code paths are compiled and tested in CI (ext4).
-> Windows and macOS `cfg` branches were written against the exact
-> `windows-sys 0.61` / `winreg 0.56` / `std` signatures, but **have not been
-> compiled on those OSes yet**. Build `cargo test --workspace` on a Windows and a
-> macOS host before the first release. The affected code is small on purpose:
+> **Verification status.** CI compiles and tests every platform branch:
+> `cargo test --locked --workspace` and clippy with `-D warnings` run on Linux,
+> Windows (`windows-2022`, MSVC) and macOS (`macos-15` arm64 and `macos-15-intel`)
+> in `.github/workflows/linux-release.yml`. The packaged apps are smoke-tested on
+> each OS: a CLI copy with read-back verification and a GUI start. Interactive
+> desktop integration (Explorer context menu, Finder Quick Actions, Dock drops) is
+> built but not exercised in CI. The platform code is small on purpose:
 > `crates/fc-engine/src/platform/meta.rs`, `cache.rs`,
 > `crates/fc-gui/src/integration.rs`.
 
