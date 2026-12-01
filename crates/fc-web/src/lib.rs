@@ -38,7 +38,6 @@ use tokio::sync::broadcast;
 use fc_engine::{Event, JobId, Queue};
 use fc_remote::access::LoginLimiter;
 use fc_remote::config::Limits;
-use fc_torrent::TorrentEngine;
 
 use auth::{ApiKeys, AuthError, HashCost, Principal, SESSION_COOKIE, SessionStore, UserStore};
 
@@ -64,9 +63,6 @@ pub struct AppState {
     pub cookie_secure: bool,
     /// The console certificate's fingerprint, shown on the sign-in page to compare by eye.
     pub certificate_fingerprint: Option<String>,
-    /// The BitTorrent lane. `None` when the console runs without one; the
-    /// torrent routes then answer 404 and the tab stays off.
-    pub torrents: Option<TorrentEngine>,
 }
 
 /// Settings for [`build`].
@@ -78,7 +74,6 @@ pub struct Config {
     /// Where accounts, paired clients, history and recovery are saved. `None` is memory-only.
     pub state_dir: Option<PathBuf>,
     pub certificate_fingerprint: Option<String>,
-    pub torrents: Option<TorrentEngine>,
 }
 
 impl Default for Config {
@@ -90,7 +85,6 @@ impl Default for Config {
             hash_cost: HashCost::default(),
             state_dir: None,
             certificate_fingerprint: None,
-            torrents: None,
         }
     }
 }
@@ -149,7 +143,6 @@ pub fn build(
         ),
         cookie_secure: config.cookie_secure,
         certificate_fingerprint: config.certificate_fingerprint,
-        torrents: config.torrents,
     });
     telemetry::spawn_producer(state.clone(), events);
     Ok(state)
@@ -236,17 +229,6 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/settings/vpn", get(api::vpn_providers))
         .route("/api/users", get(api::list_users).post(api::create_user))
         .route("/api/users/{name}", delete(api::delete_user))
-        .route("/api/torrents", get(api::list_torrents))
-        .route("/api/torrents/binding", get(api::torrent_binding))
-        .route("/api/torrents/magnet", post(api::add_magnet))
-        .route(
-            "/api/torrents/file",
-            post(api::add_torrent_file)
-                .layer(axum::extract::DefaultBodyLimit::max(api::MAX_TORRENT_FILE)),
-        )
-        .route("/api/torrents/{id}", delete(api::remove_torrent))
-        .route("/api/torrents/{id}/pause", post(api::pause_torrent))
-        .route("/api/torrents/{id}/resume", post(api::resume_torrent))
         .route("/api/storage/disks", get(storage::list_disks))
         .route("/api/storage/health", get(storage::health))
         .route("/ws/telemetry", get(telemetry::ws_handler))

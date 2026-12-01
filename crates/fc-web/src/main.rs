@@ -9,7 +9,6 @@ use std::time::Duration;
 use clap::Parser;
 use fc_engine::{Queue, QueueConfig};
 use fc_remote::tls::{Identity, https_server_config, https_server_config_from_pem};
-use fc_torrent::{EngineConfig, TorrentEngine, TorrentError};
 use fc_web::auth::{Role, UserStore};
 use fc_web::https::{PeerAddr, TlsListener};
 use fc_web::{Config, build, router};
@@ -30,17 +29,34 @@ struct Args {
     /// Read the initial admin password from a mounted secret, only on the first run.
     #[arg(long, env = "FCOPY_ADMIN_PASSWORD_FILE")]
     admin_password_file: Option<PathBuf>,
-    #[arg(long)]
+    // BitTorrent was removed. These options are still accepted, so an existing
+    // service or container command keeps starting, and each one prints a warning.
+    #[arg(long, hide = true)]
     no_torrents: bool,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     torrent_dht: bool,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     torrent_trackers: bool,
-    /// Bind all BitTorrent traffic to this network interface, such as a VPN's
-    /// (`wg0`, `tun0`). If it is missing at startup, BitTorrent stays off and copies
-    /// still run. Linux and macOS only.
-    #[arg(long, env = "FCOPY_TORRENT_INTERFACE")]
+    #[arg(long, hide = true, env = "FCOPY_TORRENT_INTERFACE")]
     torrent_interface: Option<String>,
+}
+
+impl Args {
+    /// The removed BitTorrent options this command still passes.
+    fn removed_options(&self) -> Vec<&'static str> {
+        [
+            (self.no_torrents, "--no-torrents"),
+            (self.torrent_dht, "--torrent-dht"),
+            (self.torrent_trackers, "--torrent-trackers"),
+            (
+                self.torrent_interface.is_some(),
+                "--torrent-interface (or FCOPY_TORRENT_INTERFACE)",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(set, name)| set.then_some(name))
+        .collect()
+    }
 }
 
 fn bootstrap(
@@ -104,36 +120,17 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         telemetry_interval: Duration::from_millis(100),
         ..Default::default()
     });
-    let torrents = if args.no_torrents {
-        None
-    } else {
-        match TorrentEngine::start(EngineConfig {
-            state_dir: Some(config.join("torrents")),
-            dht: args.torrent_dht,
-            trackers: args.torrent_trackers,
-            bind_interface: args.torrent_interface.clone(),
-            ..EngineConfig::new(root.join("BitTorrent"))
-        })
-        .await
-        {
-            Ok(engine) => Some(engine),
-            // The VPN is not up yet. Fail closed for BitTorrent only: copies still run.
-            Err(e @ TorrentError::InterfaceMissing(_)) => {
-                eprintln!(
-                    "warning: BitTorrent is off. {e} Restart the service once the VPN is up."
-                );
-                None
-            }
-            Err(e) => return Err(e.into()),
-        }
-    };
+    for option in args.removed_options() {
+        eprintln!(
+            "warning: {option} is ignored: BitTorrent was removed from FCOPY. Remove it from the command."
+        );
+    }
     let state = build(
         queue,
         events,
         Config {
             roots: vec![root.clone()],
             state_dir: Some(config),
-            torrents,
             certificate_fingerprint: Some(fingerprint.clone()),
             ..Default::default()
         },
@@ -161,9 +158,6 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         if let Err(error) = tokio::task::spawn_blocking(move || queue_state.queue.shutdown()).await
         {
             eprintln!("Queue shutdown failed: {error}");
-        }
-        if let Some(torrents) = &shutdown_state.torrents {
-            torrents.shutdown().await;
         }
     };
     axum::serve(
@@ -240,5 +234,29 @@ mod tests {
         );
         std::fs::write(&secret, "short").unwrap();
         assert!(bootstrap(&UserStore::new(CHEAP).unwrap(), Some(&secret)).is_err());
+    }
+
+    #[test]
+    fn removed_bittorrent_options_are_accepted_and_reported() {
+        let args = Args::try_parse_from([
+            "fcopy-web",
+            "--no-torrents",
+            "--torrent-dht",
+            "--torrent-trackers",
+            "--torrent-interface",
+            "wg0",
+        ])
+        .expect("old service commands still parse");
+        assert_eq!(
+            args.removed_options(),
+            vec![
+                "--no-torrents",
+                "--torrent-dht",
+                "--torrent-trackers",
+                "--torrent-interface (or FCOPY_TORRENT_INTERFACE)",
+            ]
+        );
+        let plain = Args::try_parse_from(["fcopy-web"]).unwrap();
+        assert!(plain.removed_options().is_empty());
     }
 }

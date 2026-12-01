@@ -16,7 +16,6 @@ crates/
   fc-gui/      `fcopy-gui` binary (egui 0.32): dashboard, queue, log drawer, decisions,
                desktop integration (--install-integration)
   fc-remote/   QUIC (quinn) remote transfer, SCRAM-Argon2 auth, discovery, history, recovery
-  fc-torrent/  BitTorrent engine over librqbit; its own lane beside the copy queue
   fc-agent/    `fcopy-agent` binary: the paired-PC service (init, serve, users, shares)
   fc-web/      axum web console (HTTPS); read-only storage views only
   fc-storage/  storage toolkit: disk inspection, SMART health, safety rules, wipe engine.
@@ -183,7 +182,7 @@ Done since the handoff, each with tests:
   Pause/resume, skip, cancel, shared live rate limits, reconnect/resume, and read-back comparison are tested.
 - Desktop GUI: Copy to a PC on the network; redesigned window (tab bar, sidebar, queue table, status bar).
 - Desktop/web appearance: shared queue-first orange console styling, planned-byte
-  progress summary and separate torrent lane. Desktop has a wide-screen telemetry
+  progress summary. Desktop has a wide-screen telemetry
   monitor; web uses cards and a collapsible monitor on narrow screens. Both offer
   Light/Dark/Low-contrast/High-contrast/System, independent warm tint and manual or
   local-time scheduled Night Shift. System tracks OS light/dark changes. Warmth is
@@ -206,7 +205,7 @@ Done since the handoff, each with tests:
   thread even without subscribers. Desktop sidebar/web History offer search,
   details and confirmed clear. Web GET/DELETE `/api/history` are owner-scoped
   (admins see/clear all); absent `Config.state_dir` means memory-only history.
-  Failed writes are surfaced and retried on refresh. No CLI/torrent history.
+  Failed writes are surfaced and retried on refresh. No CLI history.
 - Queue recovery: shared `fc-remote::recovery` persists credential-free jobs before
   enqueueing. Desktop `unfinished-desktop-jobs.toml` uses a background worker; web
   `unfinished-jobs.toml` uses `Config.state_dir` (otherwise explicitly memory-only).
@@ -219,32 +218,25 @@ Done since the handoff, each with tests:
   Shutdown interruption and failures retain records; success and explicit live
   cancellation/removal clear them. Web GET `/api/recovery` and POST
   `/api/recovery/{id}` enforce ownership/CSRF and current local roots; remote
-  recovery is admin-only. No CLI/torrent queue recovery.
+  recovery is admin-only. No CLI queue recovery.
 - Saved desktop PCs: Remote PCs supports create/edit/remove and background TLS connection
   tests; Add task selects saved profiles for upload/download. `desktop-profiles.toml`
   stores names, targets and explicitly confirmed pins, never passwords. Profile pins
   are bound to their endpoints and separate from web profiles/known_hosts.
-- VPN settings: shared catalog of ten consumer VPNs plus Tailscale/ZeroTier. Desktop saves
-  app executable links and a VPN target in `vpn-links.toml`; web provides admin-only links
-  and hands VPN targets to normal pinned pairing. Tunnels, login, routing and kill switches
-  remain managed by the provider's app/OS, not FCOPY. See README for setup.
+- Private network settings (`fc-remote::vpn`): Tailscale and ZeroTier only, each with
+  pairing guidance. Desktop saves app executable links and a target in
+  `vpn-links.toml` (links to removed consumer VPNs are dropped on load); web provides
+  admin-only links and hands targets to normal pinned pairing. Tunnels and login stay
+  in the network's own app. See README for setup.
 
 Still open:
 - Windows service: install/start/copy/stop/uninstall previously passed on this PC. Timestamped diagnostics are now written to `service.log` in the agent state directory, with one 2 MiB rotated archive (`service.log.1`). The updated end-to-end script uses isolated temporary state and checks the startup record; this logging assertion still needs an elevated run.
-- BitTorrent (fc-torrent, librqbit 9): own lane, not the copy queue, since a torrent
-  holds the one-job worker until its download finishes. Web console: admin-only tab
-  with magnet and .torrent add (optional peer addresses), pause, resume, remove,
-  delete data; rows arrive in telemetry frames. Desktop: BitTorrent tab in
-  fc-gui/src/torrent.rs, on its own runtime, with a save-folder field per transfer
-  (the tab is disabled only if the engine fails to start).
-  A magnet is listed at once as "waiting for peers", keeps its id when its file
-  list arrives, and both transfers and waiting magnets survive a restart when a
-  state directory is given (librqbit persistence plus pending-magnets.json).
-  DHT and tracker announces remain off by default for privacy; the desktop app
-  and web serve example expose explicit `--torrent-dht` and
-  `--torrent-trackers` startup opt-ins. Waiting magnets can be paused; this
-  cancels metadata discovery while preserving the row and id, and resume
-  restarts discovery. Loopback coverage verifies this behavior.
+- BitTorrent and the consumer VPN catalog were removed on 2026-11-30 (support
+  burden, legal exposure, ~2,700 lines plus librqbit; paired-PC transfer covers
+  moving files between one's own PCs). Code is in git history. `fcopy-gui` rejects
+  `--torrent-dht`/`--torrent-trackers` with a message; `fcopy-web` still accepts
+  `--no-torrents`, `--torrent-dht`, `--torrent-trackers` and `--torrent-interface`
+  (hidden) and prints a warning, so existing service commands keep starting.
 - The web console accepts a supplied PEM certificate chain and private key via `https_server_config_from_pem`; the serve example accepts `--tls-cert` and `--tls-key`. A real trusted certificate and DNS name still need to be provisioned by whoever deploys the console.
 
 ## Storage toolkit status (fc-storage)

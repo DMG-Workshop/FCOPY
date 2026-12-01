@@ -1,13 +1,11 @@
 //! Run the console on 127.0.0.1 for manual testing.
 //!
 //!     cargo run -p fc-web --example serve -- <share-root> [port] [--http] [--bind IP]
-//!     cargo run -p fc-web --example serve -- <share-root> [port] --bind 0.0.0.0 --tls-cert fullchain.pem --tls-key privkey.pem [--torrent-dht] [--torrent-trackers] [--torrent-interface wg0]
+//!     cargo run -p fc-web --example serve -- <share-root> [port] --bind 0.0.0.0 --tls-cert fullchain.pem --tls-key privkey.pem
 //!
 //! Serves HTTPS with this machine's agent identity (set FCOPY_AGENT_DIR to
 //! choose where it is kept). `--http` serves plain HTTP for local tests only.
 //! Creates an `admin` account with a random password, printed once.
-//! `--torrent-interface` binds all BitTorrent traffic to one interface, such as a
-//! VPN's; if it is missing, BitTorrent stays off and copies still run.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -15,7 +13,6 @@ use std::time::Duration;
 
 use fc_engine::{CopyOptions, Queue, QueueConfig};
 use fc_remote::tls::{Identity, https_server_config, https_server_config_from_pem};
-use fc_torrent::{EngineConfig, TorrentEngine};
 use fc_web::auth::{HashCost, Role};
 use fc_web::https::TlsListener;
 use fc_web::{Config, build, router, serve};
@@ -28,21 +25,10 @@ async fn main() {
     let mut bind = None;
     let mut cert_path = None;
     let mut key_path = None;
-    let mut torrent_dht = false;
-    let mut torrent_trackers = false;
-    let mut torrent_interface: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--http" => plain = true,
-            "--torrent-dht" => torrent_dht = true,
-            "--torrent-trackers" => torrent_trackers = true,
-            "--torrent-interface" => {
-                torrent_interface = Some(
-                    args.next()
-                        .expect("--torrent-interface needs an interface name, such as wg0"),
-                )
-            }
             "--bind" => {
                 bind = Some(
                     args.next()
@@ -63,7 +49,7 @@ async fn main() {
         }
     }
     let root = root.expect(
-        "usage: serve <share-root> [port] [--http] [--bind IP] [--tls-cert PEM --tls-key PEM] [--torrent-dht] [--torrent-trackers] [--torrent-interface NAME]",
+        "usage: serve <share-root> [port] [--http] [--bind IP] [--tls-cert PEM --tls-key PEM]",
     );
     let port = port.unwrap_or(8443);
     let bind = bind.unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
@@ -96,26 +82,6 @@ async fn main() {
         options: CopyOptions::default(),
         ..Default::default()
     });
-    // BitTorrent downloads go to a folder of their own, below the share root.
-    // Transfers and waiting magnets are kept in the agent's folder, so they survive a restart.
-    let torrent_state = fc_remote::config::default_agent_dir().join("torrents");
-    // If the engine cannot start (for example, on a host without IPv6), the console
-    // still serves copies; the BitTorrent tab shows as off, as in the desktop app.
-    let torrents = match TorrentEngine::start(EngineConfig {
-        state_dir: Some(torrent_state),
-        dht: torrent_dht,
-        trackers: torrent_trackers,
-        bind_interface: torrent_interface,
-        ..EngineConfig::new(root.join("BitTorrent"))
-    })
-    .await
-    {
-        Ok(engine) => Some(engine),
-        Err(e) => {
-            eprintln!("warning: BitTorrent is off, because the engine could not start: {e}");
-            None
-        }
-    };
     let state = build(
         queue,
         events,
@@ -126,7 +92,6 @@ async fn main() {
             hash_cost: HashCost::default(),
             state_dir: None,
             certificate_fingerprint: fingerprint.clone(),
-            torrents,
         },
     )
     .expect("start console");

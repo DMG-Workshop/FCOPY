@@ -15,7 +15,6 @@ argon2 = "0.6.0"
 axum = { version = "0.8.9", features = ["ws"] }
 base64 = "0.23.1"
 fc-engine = { path = "../fc-engine" }
-fc-torrent = { path = "../fc-torrent" }
 fc-remote = { path = "../fc-remote" }
 fc-storage = { path = "../fc-storage" }
 serde = { version = "1.0.229", features = ["derive"] }

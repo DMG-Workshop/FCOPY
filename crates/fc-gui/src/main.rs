@@ -38,7 +38,6 @@ mod remote;
 mod profiles;
 mod state;
 mod storage;
-mod torrent;
 mod vpn;
 
 use fc_engine::units::parse_size;
@@ -52,8 +51,6 @@ pub struct Startup {
     pub dest: Option<PathBuf>,
     pub limit: Option<u64>,
     pub verify: bool,
-    pub torrent_dht: bool,
-    pub torrent_trackers: bool,
 }
 
 impl Startup {
@@ -74,8 +71,6 @@ fn parse_startup() -> Result<Startup, String> {
         dest: None,
         limit: None,
         verify: false,
-        torrent_dht: false,
-        torrent_trackers: false,
     };
     let mut paths = vec![];
     let mut all_sources = false;
@@ -84,8 +79,10 @@ fn parse_startup() -> Result<Startup, String> {
         match a.as_str() {
             "--limit" => s.limit = Some(parse_size(&it.next().ok_or("--limit needs a value")?)?),
             "--verify" => s.verify = true,
-            "--torrent-dht" => s.torrent_dht = true,
-            "--torrent-trackers" => s.torrent_trackers = true,
+            // BitTorrent was removed. Without this, an old shortcut's flag would be taken as a path.
+            "--torrent-dht" | "--torrent-trackers" => {
+                return Err(format!("{a}: BitTorrent was removed from FCOPY. Remove this option from the shortcut or command."));
+            }
             // File-manager launches: every path is a source; the user picks the destination.
             "--sources" => all_sources = true,
             "--install-integration" | "--uninstall-integration" => {
@@ -103,7 +100,7 @@ fn parse_startup() -> Result<Startup, String> {
                     }
                 }
             }
-            "-h" | "--help" => return Err("usage: fcopy-gui [--limit RATE] [--verify] [--torrent-dht] [--torrent-trackers] [SOURCE... DEST]\n       fcopy-gui --sources PATH...      (pre-fill sources only)\n       fcopy-gui --install-integration | --uninstall-integration".into()),
+            "-h" | "--help" => return Err("usage: fcopy-gui [--limit RATE] [--verify] [SOURCE... DEST]\n       fcopy-gui --sources PATH...      (pre-fill sources only)\n       fcopy-gui --install-integration | --uninstall-integration".into()),
             _ => paths.push(PathBuf::from(a)),
         }
     }

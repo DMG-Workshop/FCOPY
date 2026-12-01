@@ -16,7 +16,7 @@ trap cleanup EXIT
 chmod 755 "$work"
 printf 'native-package-test-password\n' > "$work/password"
 runuser -u fcopy-web -- /usr/local/bin/fcopy-web --config /var/lib/fcopy-web \
-    --root /srv/fcopy --listen 127.0.0.1:8443 --no-torrents \
+    --root /srv/fcopy --listen 127.0.0.1:8443 \
     --admin-password-file "$work/password" > "$work/server.log" 2>&1 &
 pid=$!
 for ((attempt=0; attempt<100; attempt++)); do

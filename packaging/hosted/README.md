@@ -9,7 +9,8 @@ Initial release images and native archives support **Linux x86-64**.
 Keep `/config` and `/data` on different persistent volumes:
 
 * `/config`: private TLS identity, salted account hashes, profiles, copy history,
-  unfinished jobs and torrent state. Back this up; do not expose it as a share.
+  and unfinished jobs. Back this up; do not expose it as a share. A `torrents`
+  folder left by an older version is no longer used and can be deleted.
 * `/data`: only the files FCOPY should be able to read and modify.
 
 On the first start, an `admin` account gets a randomly generated password printed
@@ -34,9 +35,10 @@ them. A reverse proxy must use an HTTPS upstream; do not disable TLS on the
 console. No public certificate or DNS name is provisioned automatically.
 Keep this service on a trusted LAN or VPN; do not forward its port publicly.
 
-Torrents use a separate lane. DHT and tracker announces default off; explicit
-startup opt-ins are `--torrent-dht` and `--torrent-trackers`.
-`--no-torrents` disables the lane. Remote PC discovery uses multicast, which
+BitTorrent was removed. The old `--no-torrents`, `--torrent-dht`,
+`--torrent-trackers` and `--torrent-interface` options are still accepted so an
+existing command keeps starting, but each prints a warning; remove them. Remote PC
+discovery uses multicast, which
 may not cross Docker bridges or LXC networks; manually enter PC addresses.
 
 ## Docker / Compose

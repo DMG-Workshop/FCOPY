@@ -1,4 +1,5 @@
-//! Provider links and local desktop preferences. VPN tunnels remain OS-managed.
+//! Private networks (Tailscale, ZeroTier) that reach a paired PC without opening
+//! ports: app links and local desktop preferences. Their apps manage the tunnels.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -22,78 +23,8 @@ pub struct Mesh {
     pub example: &'static str,
 }
 
-/// A representative selection, not a ranking or endorsement.
+/// The private networks FCOPY explains how to pair across. Not an endorsement.
 pub const PROVIDERS: &[Provider] = &[
-    Provider {
-        id: "nordvpn",
-        name: "NordVPN",
-        download: "https://nordvpn.com/download/",
-        guide: "https://support.nordvpn.com/",
-        mesh: None,
-    },
-    Provider {
-        id: "expressvpn",
-        name: "ExpressVPN",
-        download: "https://www.expressvpn.com/vpn-download",
-        guide: "https://www.expressvpn.com/support/",
-        mesh: None,
-    },
-    Provider {
-        id: "surfshark",
-        name: "Surfshark",
-        download: "https://surfshark.com/download",
-        guide: "https://support.surfshark.com/",
-        mesh: None,
-    },
-    Provider {
-        id: "protonvpn",
-        name: "Proton VPN",
-        download: "https://protonvpn.com/download",
-        guide: "https://protonvpn.com/support/",
-        mesh: None,
-    },
-    Provider {
-        id: "mullvad",
-        name: "Mullvad",
-        download: "https://mullvad.net/en/download",
-        guide: "https://mullvad.net/en/help",
-        mesh: None,
-    },
-    Provider {
-        id: "pia",
-        name: "Private Internet Access",
-        download: "https://www.privateinternetaccess.com/download",
-        guide: "https://helpdesk.privateinternetaccess.com/",
-        mesh: None,
-    },
-    Provider {
-        id: "cyberghost",
-        name: "CyberGhost",
-        download: "https://www.cyberghostvpn.com/download",
-        guide: "https://support.cyberghostvpn.com/",
-        mesh: None,
-    },
-    Provider {
-        id: "windscribe",
-        name: "Windscribe",
-        download: "https://windscribe.com/download",
-        guide: "https://windscribe.com/guides",
-        mesh: None,
-    },
-    Provider {
-        id: "tunnelbear",
-        name: "TunnelBear",
-        download: "https://www.tunnelbear.com/download",
-        guide: "https://help.tunnelbear.com/",
-        mesh: None,
-    },
-    Provider {
-        id: "ipvanish",
-        name: "IPVanish",
-        download: "https://www.ipvanish.com/vpn-setup/",
-        guide: "https://support.ipvanish.com/",
-        mesh: None,
-    },
     Provider {
         id: "tailscale",
         name: "Tailscale",
@@ -138,8 +69,11 @@ impl DesktopLinks {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e),
         };
-        let links: Self =
+        let mut links: Self =
             toml::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        // Links saved for services no longer offered (consumer VPNs, removed with
+        // BitTorrent) are dropped instead of making the whole file unreadable.
+        links.apps.retain(|id, _| provider(id).is_some());
         links.validate()?;
         Ok(links)
     }
@@ -175,9 +109,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_has_ten_consumer_services_and_two_mesh_networks() {
-        assert_eq!(PROVIDERS.iter().filter(|p| p.mesh.is_none()).count(), 10);
-        assert_eq!(PROVIDERS.iter().filter(|p| p.mesh.is_some()).count(), 2);
+    fn catalog_is_tailscale_and_zerotier_with_pairing_guidance() {
+        let ids: Vec<&str> = PROVIDERS.iter().map(|p| p.id).collect();
+        assert_eq!(ids, ["tailscale", "zerotier"]);
+        assert!(PROVIDERS.iter().all(|p| p.mesh.is_some()));
         let mut ids = std::collections::HashSet::new();
         for p in PROVIDERS {
             assert!(ids.insert(p.id));
@@ -221,5 +156,20 @@ mod tests {
         assert_eq!(DesktopLinks::load(&path).unwrap().apps, loaded.apps);
         std::fs::write(&path, "invalid = [").unwrap();
         assert!(DesktopLinks::load(&path).is_err());
+    }
+
+    #[test]
+    fn links_to_removed_services_are_dropped_when_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vpn.toml");
+        let app = dir.path().join("app");
+        let text = format!(
+            "target = \"\"\n[apps]\nnordvpn = {:?}\ntailscale = {:?}\n",
+            app.display().to_string(),
+            app.display().to_string()
+        );
+        std::fs::write(&path, text).unwrap();
+        let links = DesktopLinks::load(&path).unwrap();
+        assert_eq!(links.apps.keys().collect::<Vec<_>>(), vec!["tailscale"]);
     }
 }

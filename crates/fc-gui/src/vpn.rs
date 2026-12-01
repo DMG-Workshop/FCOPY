@@ -1,4 +1,5 @@
-//! VPN app links and handoff to the ordinary authenticated remote transfer form.
+//! Private network (Tailscale, ZeroTier) app links and handoff to the ordinary
+//! authenticated remote transfer form.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -70,7 +71,7 @@ fn launch_command(path: &Path) -> Result<Command, String> {
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
     {
-        return Err("Select the VPN app's .exe file, not a shortcut or command script.".into());
+        return Err("Select the network app's .exe file, not a shortcut or command script.".into());
     }
     Ok(Command::new(path))
 }
@@ -87,7 +88,7 @@ impl VpnSettings {
                                 "App launch requested. Sign in and connect in the provider's app."
                                     .into()
                             }
-                            Err(e) => format!("Cannot open VPN app: {e}"),
+                            Err(e) => format!("Cannot open the network app: {e}"),
                         });
                     }
                     Err(mpsc::TryRecvError::Disconnected) => return false,
@@ -97,12 +98,12 @@ impl VpnSettings {
         });
         let mut result = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("Settings / VPN");
-            ui.label("Ten popular VPN services, plus two private networks. Not a ranking or endorsement.");
-            ui.label("Sign in and connect in the VPN app. FCOPY does not store VPN credentials, manage tunnels, or provide a kill switch.");
+            ui.heading("Settings / Private network");
+            ui.label("Tailscale or ZeroTier connect your PCs over the internet without opening ports. Not an endorsement.");
+            ui.label("Sign in and connect in the network's app on both PCs. FCOPY does not store their credentials or manage the tunnel.");
             ui.separator();
             let previous = self.selected;
-            egui::ComboBox::from_label("VPN service")
+            egui::ComboBox::from_label("Private network")
                 .selected_text(PROVIDERS[self.selected].name)
                 .show_ui(ui, |ui| {
                     for (i, p) in PROVIDERS.iter().enumerate() {

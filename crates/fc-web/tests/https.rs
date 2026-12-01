@@ -37,7 +37,6 @@ async fn console() -> (Arc<AppState>, SocketAddr, String) {
             },
             state_dir: None,
             certificate_fingerprint: Some(fingerprint.clone()),
-            torrents: None,
         },
     )
     .unwrap();
